@@ -12,6 +12,8 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 - **Security**: NoSQL injection prevention, CORS, input sanitization
 - **Testing**: Jest with unit, integration, and e2e tests
 
+Use a dedicated local standalone for the first development start. The sample configuration and watch command below use a synthetic database on loopback. Subsequent starts check its course identities. Production launches via PM2 or `npm run start:prod` require a signed receipt. Existing installations use the offline cutover. A new installation uses an independently identified empty database. [Operator commands and recovery](docs/prepare-client-entries.md)
+
 ## ✨ Core Features
 
 ### 🧠 Psychology Practice Management
@@ -48,7 +50,7 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 
 ### Prerequisites
 
-- Node.js (v16 or higher)
+- Node.js 22 (see `.nvmrc`)
 - MongoDB (v4.4 or higher)
 - npm or yarn
 
@@ -69,32 +71,17 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 
 3. **Environment Configuration**
 
-   Create `config/.env` file with the following variables:
+   Copy the example and set the local JWT secret (at least 32 characters) and API client credentials.
 
-   ```env
-   # Application
-   NODE_ENV=dev
-   PORT=3000
-   WEBSOCKET_PORT=3004
-   CORS_ORIGINS=http://localhost:3000-3999
-   PUBLIC_WEB_URL=https://psydom.org
-
-   # Database
-   MONGO_URL=mongodb://localhost:27017
-   MONGO_DBNAME=dom_bot_api
-   MONGO_INITDB_ROOT_USERNAME=admin
-   MONGO_INITDB_ROOT_PASSWORD=password
-
-   # JWT
-   JWT_SECRET=your-secret-key
-   JWT_EXPIRES_IN=1d
+   ```sh
+   cp config/.env.example config/.env
    ```
 
    `CORS_ORIGINS` accepts a comma-separated list of exact origins. With `NODE_ENV=dev`, the optional entry `http://localhost:3000-3999` allows HTTP on `localhost` for ports 3000 through 3999 inclusive. Empty/omitted values default to `http://localhost:3006`.
 
-   `PUBLIC_WEB_URL` is the required site origin used for both the linked site address and administrator application deep link in notifications. It must be an absolute HTTP(S) origin without credentials, path, query, or fragment and with a Telegram-compatible hostname. Use `https://psydom.org` locally and in production.
+   `PUBLIC_WEB_URL` is the required site origin used for both the linked site address and administrator application deep link in notifications. It must be an absolute HTTP(S) origin without credentials, path, query, or fragment and with a Telegram-compatible hostname. The example uses `http://127.0.0.1:3006` for local synthetic data. Production uses `https://psydom.org`.
 
-   With the standard local value, an application notification created by a local API links to the production admin site, where the local application ID does not exist. This is an accepted limitation of using one origin for both links. For a temporary same-machine Telegram Desktop check, set `PUBLIC_WEB_URL=http://127.0.0.1:3006` and add `http://127.0.0.1:3006` to `CORS_ORIGINS`; both notification links will then point to loopback.
+   For a same-machine Telegram Desktop check, include `http://127.0.0.1:3006` in `CORS_ORIGINS` when opening the web app there.
 
    Website application notifications use the existing `MESSAGE` notification type. After a successful application save, the API resolves the form type's responsible-user route and synchronously awaits one best-effort notification creation attempt. A configured non-empty route uses explicit current Admin/Editor recipients whose DOM accounts own a trusted `User.telegramId`; a missing, empty, or ineffective route falls back to all current linked Admin accounts. If no linked Admin fallback exists, notification creation is skipped rather than passing `recipients: []`, and the saved application remains successful. The stored message contains two UTF-16 `text_link` entities: the site address and `Открыть заявку`, whose URL is `${PUBLIC_WEB_URL}/ru/admin/applications?applicationId=<id>`. Notification preparation or creation failures are logged safely and do not change the successful application response.
 
@@ -104,7 +91,11 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 
 4. **Database Setup**
 
-   Ensure MongoDB is running and accessible with the configured credentials.
+   Start the dedicated local MongoDB once. On subsequent runs use `docker start dom-course-dev` if it has stopped.
+
+   ```sh
+   docker run -d --name dom-course-dev -p 127.0.0.1:27028:27017 mongo:7
+   ```
 
 5. **Start the application**
    ```bash
@@ -115,7 +106,7 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 
 ```bash
 # Development
-npm run start:dev          # Start in watch mode
+npm run start:dev          # Watch the isolated local database
 npm run start:debug        # Start with debug mode
 
 # Building
@@ -236,6 +227,7 @@ The API implements comprehensive protection against NoSQL injection attacks:
   - `BOT_CLIENT_NAME`, `BOT_CLIENT_PASSWORD`
   - `WEB_CLIENT_NAME`, `WEB_CLIENT_PASSWORD`
   - `MONGO_URL`, `MONGO_DBNAME`, `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`
+  - `COURSE_EXPECT_DB`, `COURSE_EXPECT_HOST`, `COURSE_EXPECT_PROFILE_UUID`, `COURSE_MIGRATION_KEY`, `COURSE_READY_FILE`
   - `REMOTE_HOST`, `REMOTE_USER`, `SSH_PRIVATE_KEY`, `REMOTE_TARGET`, `REMOTE_UPLOADS_PATH`
 - Deploy uses deterministic server dependency install: `npm ci --omit=dev`.
 - Deploy performs PM2 zero-downtime cutover (`reload` when process exists, `start` otherwise).
@@ -244,7 +236,7 @@ The API implements comprehensive protection against NoSQL injection attacks:
 - Deploy runs auth branch smoke checks and verifies structured reasons:
   - valid API client + bad user => `invalid_user_credentials`
   - invalid API client => `invalid_api_client`
-- Rollback runs automatically when the deploy job fails for both `push` and `workflow_dispatch` triggers.
+- Legacy automatic and manual binary rollback are disabled for this migration. On deployment failure, keep writers fenced and follow the separately authorized [recovery runbook](docs/prepare-client-entries.md#recovery-boundaries).
 - Deployment shell behavior is centralized in reusable scripts under `scripts/deploy/*`:
   - `scripts/deploy/lib.sh`
   - `scripts/deploy/post_sync_start.sh`

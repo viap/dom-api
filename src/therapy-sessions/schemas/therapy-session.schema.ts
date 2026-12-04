@@ -7,6 +7,7 @@ import { UserDocument } from '@/users/schemas/user.schema';
 
 @Schema({ timestamps: true })
 export class TherapySession {
+  @Prop() clientEntryId?: string;
   @Prop({ required: true, default: () => Date.now() })
   dateTime: number;
 

@@ -1,3 +1,4 @@
+import type { Response } from 'express';
 import {
   BadRequestException,
   Body,
@@ -5,6 +6,9 @@ import {
   Delete,
   ForbiddenException,
   Get,
+  Header,
+  Res,
+  HttpCode,
   Param,
   Post,
   Put,
@@ -12,12 +16,19 @@ import {
   Request,
   UseGuards,
 } from '@nestjs/common';
+import { ArchiveCommand, CourseActor } from '@/psychologists/course-archive';
+import {
+  archiveSchema,
+  restoreSchema,
+} from '@/psychologists/schemas/joi.course-transition.schema';
 import { currentUserAlias } from '@/common/const/current-user-alias';
 import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
 import { TherapyRequestQueryParams } from '@/common/types/therapy-request-params.types';
 import { JoiValidationPipe } from '@/joi/joi.pipe';
 import { Roles } from '@/roles/decorators/role.docorator';
 import { Role } from '@/roles/enums/roles.enum';
+import { AcceptTherapyRequestDto } from './dto/accept-therapy-request.dto';
+import { acceptTherapyRequestSchema } from './schemas/joi.accept-therapy-request.schema';
 import { CreateTherapyRequestDto } from './dto/create-therapy-request.dto';
 import { UpdateTherapyRequestDto } from './dto/update-therapy-request.dto';
 import { joiCreateTherapyRequestSchema } from './schemas/joi.create-therapy-request.schema';
@@ -33,50 +44,95 @@ export class TherapyRequestsController {
 
   @Get()
   @Roles(Role.Admin, Role.Editor)
-  getAll(@Query() params?: TherapyRequestQueryParams) {
-    let accepted: boolean | undefined;
-    try {
-      accepted = params?.accepted
-        ? !!JSON.parse(params.accepted.toString())
-        : undefined;
-    } catch {
-      accepted = undefined;
-    }
-    return this.therapyRequestService.getAll({ accepted });
+  async getAll(
+    @Request() request: EnhancedRequest,
+    @Res({ passthrough: true }) response: Response,
+    @Query() params?: TherapyRequestQueryParams,
+  ) {
+    return this.list(request, response, params);
   }
 
   @Get(':therapyRequestId')
-  getOne(@Param('therapyRequestId') therapyRequestId: string) {
-    return this.therapyRequestService.getById(therapyRequestId);
+  @Header('Cache-Control', 'private, no-store')
+  getOne(
+    @Param('therapyRequestId') therapyRequestId: string,
+    @Request() request: EnhancedRequest,
+  ) {
+    return this.therapyRequestService.detail(
+      therapyRequestId,
+      this.actor(request),
+    );
   }
 
   @Get('/psychologist/:psychologistId')
   getAllForPsychologist(
     @Request() request: EnhancedRequest,
     @Param('psychologistId') psychologistId: string,
+    @Res({ passthrough: true }) response: Response,
     @Query() params?: TherapyRequestQueryParams,
+  ) {
+    const owner =
+      psychologistId === currentUserAlias
+        ? request.psychologistContext?.id
+        : psychologistId;
+    if (!owner) {
+      response.setHeader('X-Total-Count', '0');
+      return [];
+    }
+    return this.list(request, response, params, owner);
+  }
+
+  private async list(
+    request: EnhancedRequest,
+    response: Response,
+    params?: TherapyRequestQueryParams,
+    owner?: string,
   ) {
     let accepted: boolean | undefined;
     try {
-      accepted = params?.accepted
-        ? !!JSON.parse(params.accepted.toString())
-        : undefined;
+      accepted =
+        params?.accepted != null
+          ? !!JSON.parse(params.accepted.toString())
+          : undefined;
     } catch {
       accepted = undefined;
     }
+    const rows = await this.therapyRequestService.list(
+      this.actor(request),
+      params?.status === 'archived',
+      { accepted },
+      owner,
+    );
+    response.setHeader('X-Total-Count', String(rows.length));
+    return rows;
+  }
 
-    if (psychologistId && psychologistId !== currentUserAlias) {
-      return this.therapyRequestService.getAllForPsychologist(psychologistId, {
-        accepted,
-      });
-    } else if (request.psychologistContext) {
-      return this.therapyRequestService.getAllForPsychologist(
-        request.psychologistContext.id,
-        {
-          accepted,
-        },
-      );
-    }
+  private actor(req: EnhancedRequest): CourseActor {
+    return { ...req.userContext, owner: req.psychologistContext?.id };
+  }
+
+  @Post(':therapyRequestId/archive')
+  @HttpCode(200)
+  archive(
+    @Request() req: EnhancedRequest,
+    @Param('therapyRequestId') requestId: string,
+    @Body(new JoiValidationPipe(archiveSchema)) dto: ArchiveCommand,
+  ) {
+    return this.therapyRequestService
+      .archive()
+      .transition({ requestId }, this.actor(req), 'archive', dto);
+  }
+  @Post(':therapyRequestId/restore')
+  @HttpCode(200)
+  restore(
+    @Request() req: EnhancedRequest,
+    @Param('therapyRequestId') requestId: string,
+    @Body(new JoiValidationPipe(restoreSchema))
+    dto: Pick<ArchiveCommand, 'expectedVersion'>,
+  ) {
+    return this.therapyRequestService
+      .archive()
+      .transition({ requestId }, this.actor(req), 'restore', dto);
   }
 
   @Post()
@@ -92,12 +148,15 @@ export class TherapyRequestsController {
   acceptRequest(
     @Request() request: EnhancedRequest,
     @Param('therapyRequestId') therapyRequestId: string,
+    @Body(new JoiValidationPipe(acceptTherapyRequestSchema))
+    choice?: AcceptTherapyRequestDto,
   ) {
     // A psychologist's claim must still name them, so a concurrent transfer
     // to a colleague wins; admins and editors accept on anyone's behalf.
     return this.therapyRequestService.acceptRequest(
       therapyRequestId,
       this.ownPsychologistId(request),
+      choice?.mode ? choice : undefined,
     );
   }
 

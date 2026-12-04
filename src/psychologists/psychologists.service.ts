@@ -1,41 +1,35 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import mongoose, { Model } from 'mongoose';
+import { Model } from 'mongoose';
 import { SocialNetworks } from '@/common/enums/social-networks.enum';
 import { addItems } from '@/common/utils/add-items';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { removeItems } from '@/common/utils/remove-item';
 import { Role } from '@/roles/enums/roles.enum';
-import { TherapyRequestDocument } from '@/therapy-requests/schemas/therapy-request.schema';
+import { CourseArchive, CourseActor, courseVersion } from './course-archive';
+import { deletionGuard, hasSavedSession } from './session-admission';
+import { CourseOpening, manualDigest } from './course-opening';
+import { CourseRecords, conflict, oid, rawId, refs } from './course-records';
 import { UsersService } from '@/users/users.service';
 import { CreateNewClientDto } from './dto/create-new-client.dto';
 import { CreatePsychologistDto } from './dto/create-psychologist.dto';
 import { EditMyClientDto } from './dto/edit-my-client.dto';
 import { UpdatePsychologistDto } from './dto/update-psychologist.dto';
-import { Client } from './schemas/clients.schema';
 import {
   Psychologist,
   PsychologistDocument,
 } from './schemas/psychologist.schema';
 
+const directoryProfileFields =
+  'user currency sessionDurations education isInTheClub __v';
 const directoryUserFields = 'name';
 
-const submodels = [
-  'user',
-  {
-    path: 'clients',
-    populate: [
-      {
-        path: 'user',
-        model: 'User',
-      },
-      {
-        path: 'therapyRequest',
-        model: 'TherapyRequest',
-      },
-    ],
-  },
-];
+const submodels = ['user', 'clients.user', 'clients.therapyRequest'];
 
 @Injectable()
 export class PsychologistsService {
@@ -50,7 +44,7 @@ export class PsychologistsService {
   async getAll(): Promise<Array<PsychologistDocument>> {
     const psychologists = await this.psychologistModel
       .find()
-      .select('-clients')
+      .select(directoryProfileFields)
       .populate({
         path: 'user',
         select: directoryUserFields,
@@ -70,7 +64,7 @@ export class PsychologistsService {
 
     const psychologist = await this.psychologistModel
       .findById(validId)
-      .select('-clients')
+      .select(directoryProfileFields)
       .populate({
         path: 'user',
         select: directoryUserFields,
@@ -87,7 +81,7 @@ export class PsychologistsService {
   ): Promise<PsychologistDocument | null> {
     return this.psychologistModel
       .findOne({ user: userId })
-      .select('-clients')
+      .select(directoryProfileFields)
       .populate('user')
       .exec();
   }
@@ -96,6 +90,7 @@ export class PsychologistsService {
     id: string,
     populated = true,
   ): Promise<PsychologistDocument | null> {
+    if (!validateObjectId(String(id))) return null;
     return this.psychologistModel
       .findById(id)
       .populate(populated ? submodels : undefined)
@@ -109,10 +104,154 @@ export class PsychologistsService {
       .exec();
   }
 
-  async getClients(psychologistId: string): Promise<Array<Client>> {
-    return (
-      await this.psychologistModel.findById(psychologistId).populate(submodels)
-    ).clients.filter((client) => client.user);
+  async getClients(psychologistId: string, archived = false) {
+    if (!validateObjectId(String(psychologistId))) return [];
+    const profile = await this.psychologistModel
+      .findById(psychologistId)
+      .exec();
+    if (!profile) return [];
+    const rawCards = profile.clients.map((e) => ({
+      id: rawId(e.clientEntryId),
+      request: rawId(e.therapyRequest),
+      hasRequest: e.therapyRequest != null,
+    }));
+    const counts = await this.records().listLinkCounts(
+      rawCards.map((c) => c.request),
+      rawCards.map((c) => c.id),
+    );
+    await profile.populate(submodels);
+    const pending = await this.records()
+      .requests.find(
+        { 'acceptance.owner': String(profile._id), acceptancePending: true },
+        { projection: { 'acceptance.entryId': 1 } },
+      )
+      .toArray();
+    const reserved = new Set(pending.map((r) => r.acceptance.entryId));
+    return profile.toObject().clients.flatMap((client, index) => {
+      if (
+        !client.user ||
+        ((client.therapyRequest || client).status === 'archived') !== archived
+      )
+        return [];
+      const pending = reserved.has(rawId(client.clientEntryId));
+      const request = client.therapyRequest,
+        raw = rawCards[index];
+      const broken =
+        counts.entryCase(raw.id, !raw.hasRequest) ??
+        (raw.hasRequest && !request
+          ? 'REQUEST_MISSING'
+          : request && !pending
+          ? counts.requestCase(
+              raw.request,
+              rawId(request.clientEntryId),
+              psychologistId,
+              request.accepted,
+            )
+          : null);
+      return [
+        {
+          ...client,
+          ...(broken ? { caseCode: broken } : {}),
+          transitionedAt: (request || client).transitionedAt ?? null,
+          status: archived ? 'archived' : 'active',
+          acceptancePending: pending,
+          expectedVersion:
+            pending || broken || !client.clientEntryId
+              ? undefined
+              : courseVersion(
+                  request ? 'pair' : 'manual',
+                  psychologistId,
+                  rawId(request?._id),
+                  rawId(client.clientEntryId),
+                  request ? request.courseRevision : client.revision,
+                ),
+          allowedActions: pending
+            ? ['continueAcceptance']
+            : broken
+            ? []
+            : [archived ? 'restore' : 'archive'],
+        },
+      ];
+    });
+  }
+
+  archive() {
+    return new CourseArchive(this.records());
+  }
+
+  async clientDetail(owner: string, entryId: string, actor: CourseActor) {
+    if (!rawId(entryId)) throw new NotFoundException();
+    const profile = await this.psychologistModel
+      .findById(owner)
+      .populate(submodels)
+      .exec();
+    const card = profile
+      ?.toObject()
+      .clients.find((c) => rawId(c.clientEntryId) === rawId(entryId));
+    if (!card) throw new NotFoundException();
+    let detail;
+    try {
+      detail = await this.archive().detail({ owner, entryId }, actor);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const code = (error.getResponse() as { code: string }).code;
+      return {
+        ...card,
+        status:
+          (card.therapyRequest || card).status === 'archived'
+            ? 'archived'
+            : 'active',
+        caseCode: code,
+        acceptancePending: code === 'ACCEPTANCE_PENDING',
+        allowedActions:
+          code === 'ACCEPTANCE_PENDING' ? ['continueAcceptance'] : [],
+      };
+    }
+    const user = rawId(card.user?._id);
+    const records = this.records();
+    const person = {
+      psychologist: { $in: refs(owner) },
+      client: { $in: refs(user) },
+    };
+    const filters: Record<string, unknown>[] = [
+      { clientEntryId: { $in: refs(entryId) } },
+    ];
+    if (detail.therapyRequestId)
+      filters.push({
+        clientEntryId: null,
+        therapyRequest: { $in: refs(detail.therapyRequestId) },
+      });
+    const [sessions, totals] = await Promise.all([
+      records.sessions
+        .find(
+          { ...person, $or: filters },
+          {
+            projection: {
+              dateTime: 1,
+              duration: 1,
+              price: 1,
+              commission: 1,
+              descr: 1,
+              clientEntryId: 1,
+              therapyRequest: 1,
+            },
+          },
+        )
+        .sort({ dateTime: 1, _id: 1 })
+        .toArray(),
+      records.sessions
+        .aggregate<{ minutes: number }>([
+          { $match: person },
+          { $group: { _id: null, minutes: { $sum: '$duration' } } },
+        ])
+        .toArray(),
+    ]);
+    return {
+      ...card,
+      ...detail,
+      sessions,
+      personHours: (totals[0]?.minutes ?? 0) / 60,
+    };
   }
 
   async create(
@@ -155,149 +294,216 @@ export class PsychologistsService {
     return this.getById(id);
   }
 
+  private records() {
+    return new CourseRecords(this.psychologistModel.db.db);
+  }
+
   async addClientFromUser(
     psychologistId: string,
     userId: string,
-    therapyRequest?: TherapyRequestDocument,
   ): Promise<boolean> {
-    const psychologist = await this.getById(psychologistId);
-    const user = await this.userService.getById(userId);
-
-    if (psychologist && user) {
-      if (
-        !psychologist.clients.find((client) => {
-          // client.user is populated here; compare ids, not objects to strings
-          return (
-            String(client.user?._id ?? client.user) === user._id.toString()
-          );
-        })
-      ) {
-        psychologist.clients.push({
-          user: user._id,
-          descr: '',
-          therapyRequest: therapyRequest?._id,
-        });
-        await psychologist.save();
-      }
-      return true;
-    } else {
+    if (
+      !validateObjectId(psychologistId) ||
+      !(await this.userService.getById(userId))
+    )
       return false;
-    }
+    return new CourseOpening(this.records(), psychologistId, userId).addManual(
+      '',
+      true,
+    );
   }
 
   async addNewClient(
     psychologistId: string,
     newClient: CreateNewClientDto,
-    therapyRequest?: TherapyRequestDocument,
   ): Promise<boolean> {
-    const psychologist = await this.getById(psychologistId);
-    if (psychologist) {
-      // The Telegram id is the bot login identity; a client created from a
-      // form or a therapy request must not get one (it could be anyone's).
-      const contacts = (newClient.contacts ?? []).map(
-        ({ network, username, hidden }) => ({ network, username, hidden }),
-      );
-      const telegramUserName = contacts.find(
-        (contact) => contact.network === SocialNetworks.Telegram,
-      )?.username;
-
-      // NOTE: if telegram contact is provided try to find in existed users
-      const existedUser = telegramUserName
-        ? await this.userService.getByTelegramUserName(telegramUserName)
-        : undefined;
-
-      if (existedUser) {
-        psychologist.clients.push({
-          user: existedUser._id,
-          descr: newClient.descr || existedUser.descr || '',
-          therapyRequest: therapyRequest?._id,
-        });
-      } else {
-        const user = await this.userService.create({
-          name: newClient.name,
-          contacts: contacts.length ? contacts : undefined,
-        });
-
-        psychologist.clients.push({
-          user: user._id,
-          descr: newClient.descr || '',
-          therapyRequest: therapyRequest?._id,
-        });
-      }
-
-      await psychologist.save();
-      return true;
-    } else {
-      return false;
-    }
+    if (!(await this.getById(psychologistId, false))) return false;
+    const contacts = (newClient.contacts ?? []).map(
+      ({ network, username, hidden }) => ({ network, username, hidden }),
+    );
+    const username = contacts.find(
+      (c) => c.network === SocialNetworks.Telegram,
+    )?.username;
+    const existing =
+      username && (await this.userService.getByTelegramUserName(username));
+    const signature = manualDigest([
+      newClient.name,
+      newClient.descr ?? '',
+      contacts,
+    ]);
+    const key = manualDigest([
+      rawId(psychologistId),
+      newClient.operationId ?? signature,
+    ]);
+    // A stable command identity reserves a new account ID. It never attaches to
+    // an existing account merely because the command produced the same hash.
+    const reserved = manualDigest(['manual-account', key]).slice(0, 24);
+    const userId = existing ? String(existing._id) : reserved;
+    const records = this.records();
+    const provision =
+      userId !== reserved
+        ? undefined
+        : async () => {
+            const prior = await records.users.findOne(
+              { _id: oid(reserved) },
+              { projection: { manualCreationKey: 1 } },
+            );
+            if (prior) {
+              if (prior.manualCreationKey !== key)
+                conflict('IDENTITY_UNCONFIRMED', psychologistId);
+              return;
+            }
+            try {
+              await this.userService.create(
+                {
+                  name: newClient.name,
+                  contacts: contacts.length ? contacts : undefined,
+                },
+                { id: reserved, key },
+              );
+            } catch (error) {
+              if (
+                !(await records.users.findOne({
+                  _id: oid(reserved),
+                  manualCreationKey: key,
+                }))
+              )
+                throw error;
+            }
+          };
+    return new CourseOpening(records, psychologistId, userId).addManual(
+      newClient.descr || existing?.descr || '',
+      false,
+      { key, signature, explicit: !!newClient.operationId, provision },
+    );
   }
 
-  async deleteClient(psychologistId: string, userId: string): Promise<boolean> {
-    const validUserId = validateObjectId(userId);
-    if (!validUserId) {
+  private async mutateClient(
+    owner: string,
+    user: string,
+    edit?: EditMyClientDto,
+    entryId?: string,
+  ) {
+    if (!validateObjectId(user))
       throw new BadRequestException('Invalid user id');
+    const records = this.records();
+    const opening = new CourseOpening(records, String(owner), user);
+    const profile = await opening.profile();
+    if (!profile) return false;
+    if (!(await records.ownerExists(profile)))
+      conflict('OWNER_USER_MISSING', String(owner));
+    await opening.assertAvailable(profile, String(owner));
+    const matching = opening
+      .entries(profile)
+      .filter((row) => !entryId || rawId(row.clientEntryId) === rawId(entryId));
+    if (!matching.length) return false;
+    if (matching.length !== 1) conflict('ENTRY_AMBIGUOUS', String(owner));
+    const [entry] = matching;
+    {
+      const { archived, state } = await records.checkEntry(
+        String(owner),
+        entry,
+        String(owner),
+      );
+      if (archived || (!edit && state === 'pair'))
+        conflict('COURSE_PROTECTED', String(owner));
     }
-
-    const psychologist = await this.getById(psychologistId);
-    if (psychologist) {
-      const result = await this.psychologistModel.updateOne(
-        { _id: psychologist._id },
-        {
+    const protection = edit
+      ? {}
+      : deletionGuard(profile, rawId(entry.clientEntryId));
+    if (!edit && (await hasSavedSession(records, opening.owner, [entry])))
+      conflict('COURSE_PROTECTED', owner);
+    const condition = {
+      ...protection,
+      ...opening.guard(opening.generation(profile)),
+      clients: profile.clients,
+    };
+    const change = edit
+      ? {
+          $set: {
+            ['clients.' + profile.clients.indexOf(entry) + '.descr']:
+              edit.descr,
+          },
+        }
+      : {
           $pull: {
             clients: {
-              user: {
-                $eq: new mongoose.Types.ObjectId(validUserId),
-              },
+              clientEntryId: entry.clientEntryId,
             },
           },
-        },
-      );
-
-      return result.modifiedCount > 0;
-    } else {
-      return false;
-    }
-  }
-
-  async editPsychologistClient(
-    psychologistId: string,
-    userId: string,
-    client: EditMyClientDto,
-  ): Promise<boolean> {
-    if (!validateObjectId(userId)) {
-      throw new BadRequestException('Invalid user id');
-    }
-
-    await this.psychologistModel.findByIdAndUpdate(
-      psychologistId,
-      {
-        $set: {
-          'clients.$[outer].descr': client.descr,
-        },
-      },
-      {
-        arrayFilters: [{ 'outer.user': new mongoose.Types.ObjectId(userId) }],
-      },
-    );
-
+        };
+    const result = await records.profiles.updateOne(condition, {
+      ...change,
+      $inc: { [opening.versionPath]: 1 },
+    });
+    if (!result.matchedCount) conflict('CHOICE_STALE', String(owner));
     return true;
+  }
+  async mutateEntry(owner: string, entryId: string, edit?: EditMyClientDto) {
+    if (!rawId(entryId)) throw new NotFoundException();
+    const rows = await this.records().entries('clientEntryId', entryId);
+    const row = rows.find((r) => rawId(r.owner) === rawId(owner));
+    if (!row) throw new NotFoundException();
+    return this.mutateClient(owner, rawId(row.entry.user), edit, entryId);
+  }
+  deleteClient(owner: string, user: string) {
+    return this.mutateClient(owner, user);
+  }
+  editPsychologistClient(owner: string, user: string, edit: EditMyClientDto) {
+    return this.mutateClient(owner, user, edit);
   }
 
   async delete(id: string): Promise<boolean> {
-    const psychologist = await this.getById(id);
-
-    if (psychologist) {
-      const user = await this.userService.getById(
-        psychologist.user._id.toString(),
-      );
-      user.roles = removeItems<Role>(psychologist.user.roles, [
-        Role.Psychologist,
-      ]);
-      await user.save();
-
-      return !!(await this.psychologistModel.findByIdAndRemove(id));
+    if (!validateObjectId(id)) return false;
+    const records = this.records();
+    if (
+      await records.requests.findOne(
+        { 'acceptance.owner': rawId(id), acceptancePending: true },
+        { projection: { _id: 1 } },
+      )
+    )
+      conflict('COURSE_PROTECTED', id);
+    const current = await records.profiles.findOne({ _id: oid(id) });
+    if (!current) return false;
+    const guard = deletionGuard(current);
+    const cards = current.clients ?? [];
+    if (
+      !Array.isArray(cards) ||
+      cards.some(
+        (card) =>
+          !card ||
+          !rawId(card.clientEntryId) ||
+          !rawId(card.user) ||
+          card.therapyRequest != null ||
+          card.status === 'archived' ||
+          (card.history != null &&
+            (!Array.isArray(card.history) || card.history.length)),
+      ) ||
+      (await hasSavedSession(records, id, cards))
+    )
+      conflict('COURSE_PROTECTED', id);
+    const profile = await records.profiles.findOneAndDelete({
+      _id: oid(id),
+      user: current.user,
+      ...guard,
+      clients: current.clients ?? null,
+      $or: [{ courseLocks: null }, { courseLocks: {} }],
+    });
+    if (!profile.value) {
+      if (
+        await records.profiles.findOne(
+          { _id: oid(id) },
+          { projection: { _id: 1 } },
+        )
+      )
+        conflict('COURSE_PROTECTED', id);
+      return false;
     }
-
-    return false;
+    const user = await this.userService.getById(rawId(profile.value.user));
+    if (user) {
+      user.roles = removeItems<Role>(user.roles, [Role.Psychologist]);
+      await user.save();
+    }
+    return true;
   }
 }

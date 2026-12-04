@@ -132,7 +132,7 @@ describe('RequestsController', () => {
         'r1',
       );
 
-      expect(service.acceptRequest).toHaveBeenCalledWith('r1', 'p1');
+      expect(service.acceptRequest).toHaveBeenCalledWith('r1', 'p1', undefined);
     });
 
     it('lets admins accept regardless of their own profile', () => {
@@ -144,7 +144,11 @@ describe('RequestsController', () => {
         'r1',
       );
 
-      expect(service.acceptRequest).toHaveBeenCalledWith('r1', undefined);
+      expect(service.acceptRequest).toHaveBeenCalledWith(
+        'r1',
+        undefined,
+        undefined,
+      );
     });
   });
 

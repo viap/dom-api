@@ -30,6 +30,8 @@ require_env \
   MONGO_INITDB_ROOT_USERNAME \
   MONGO_INITDB_ROOT_PASSWORD
 
+marker="${APP_ROOT%/}.course-cutover"
+[[ -f "$marker" && ! -L "$marker" && $(cat -- "$marker") == "course-schema-v1 ${APP_ROOT%/}" ]] || { echo "Course cutover interlock missing or invalid" >&2; exit 1; }
 cd "${APP_ROOT}"
 
 echo "Validating CORS_ORIGINS format..."
@@ -37,7 +39,7 @@ validate_cors_origins "${CORS_ORIGINS}"
 echo "Configured CORS_ORIGINS: ${CORS_ORIGINS}"
 
 echo "Restarting domApi with updated environment..."
-pm2 restart domApi --update-env
+pm2_cutover_domapi
 pm2 status
 
 if ! healthcheck_with_retries "${PORT}" "Manual restart"; then

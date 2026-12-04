@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
+import { CourseOpening } from './course-opening';
 import { PsychologistsService } from './psychologists.service';
 import { Psychologist } from './schemas/psychologist.schema';
 import { UsersService } from '../users/users.service';
@@ -16,6 +17,13 @@ describe('PsychologistService', () => {
 
   beforeEach(async () => {
     const mockPsychologistModel = {
+      db: {
+        db: {
+          collection: jest.fn(() => ({
+            findOne: jest.fn().mockResolvedValue(null),
+          })),
+        },
+      },
       find: jest.fn(),
       findById: jest.fn(),
       findOne: jest.fn(),
@@ -67,7 +75,9 @@ describe('PsychologistService', () => {
 
     const result = await service.getAll();
 
-    expect(query.select).toHaveBeenCalledWith('-clients');
+    expect(query.select).toHaveBeenCalledWith(
+      'user currency sessionDurations education isInTheClub __v',
+    );
     expect(query.populate).toHaveBeenCalledWith({
       path: 'user',
       select: 'name',
@@ -96,7 +106,9 @@ describe('PsychologistService', () => {
       service.getDirectoryEntry('507f1f77bcf86cd799439012'),
     ).resolves.toBeNull();
 
-    expect(query.select).toHaveBeenCalledWith('-clients');
+    expect(query.select).toHaveBeenCalledWith(
+      'user currency sessionDurations education isInTheClub __v',
+    );
     expect(query.populate).toHaveBeenCalledWith({
       path: 'user',
       select: 'name',
@@ -104,33 +116,47 @@ describe('PsychologistService', () => {
     });
   });
 
+  const owner = '507f1f77bcf86cd799439011';
+  const userId = '507f1f77bcf86cd799439012';
+  let open: jest.SpyInstance;
+  beforeEach(() => {
+    open = jest
+      .spyOn(CourseOpening.prototype, 'addManual')
+      .mockImplementation(async (_descr, _existing, command) => {
+        await command?.provision?.();
+        return true;
+      });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
   it('addNewClient should create a user when contacts are missing', async () => {
     const psychologist = {
       clients: [],
       save: jest.fn().mockResolvedValue(undefined),
     };
-    const createdUser = { _id: 'new-user-id' };
+    const createdUser = { _id: userId };
     jest.spyOn(service, 'getById').mockResolvedValue(psychologist as any);
     mockUsersService.getByTelegramUserName.mockResolvedValue(null);
     mockUsersService.create.mockResolvedValue(createdUser);
 
-    const result = await service.addNewClient('psychologist-id', {
+    const result = await service.addNewClient(owner, {
       name: 'No Contacts Client',
       descr: 'descr',
     });
 
     expect(result).toBe(true);
     expect(mockUsersService.getByTelegramUserName).not.toHaveBeenCalled();
-    expect(mockUsersService.create).toHaveBeenCalledWith({
-      name: 'No Contacts Client',
-      contacts: undefined,
-    });
-    expect(psychologist.clients).toContainEqual({
-      user: 'new-user-id',
-      descr: 'descr',
-      therapyRequest: undefined,
-    });
-    expect(psychologist.save).toHaveBeenCalled();
+    expect(mockUsersService.create).toHaveBeenCalledWith(
+      {
+        name: 'No Contacts Client',
+        contacts: undefined,
+      },
+      expect.objectContaining({
+        id: expect.any(String),
+        key: expect.any(String),
+      }),
+    );
+    expect(open).toHaveBeenCalledWith('descr', false, expect.any(Object));
   });
 
   it('addNewClient should use existing user by telegram username when telegram contact is provided', async () => {
@@ -138,14 +164,14 @@ describe('PsychologistService', () => {
       clients: [],
       save: jest.fn().mockResolvedValue(undefined),
     };
-    const existedUser = { _id: 'existing-user-id', descr: 'existing descr' };
+    const existedUser = { _id: userId, descr: 'existing descr' };
     const contacts = [
       { network: SocialNetworks.Telegram, username: 'telegram_user' },
     ];
     jest.spyOn(service, 'getById').mockResolvedValue(psychologist as any);
     mockUsersService.getByTelegramUserName.mockResolvedValue(existedUser);
 
-    const result = await service.addNewClient('psychologist-id', {
+    const result = await service.addNewClient(owner, {
       name: 'Telegram Client',
       contacts: contacts as any,
     });
@@ -155,12 +181,11 @@ describe('PsychologistService', () => {
       'telegram_user',
     );
     expect(mockUsersService.create).not.toHaveBeenCalled();
-    expect(psychologist.clients).toContainEqual({
-      user: 'existing-user-id',
-      descr: 'existing descr',
-      therapyRequest: undefined,
-    });
-    expect(psychologist.save).toHaveBeenCalled();
+    expect(open).toHaveBeenCalledWith(
+      'existing descr',
+      false,
+      expect.any(Object),
+    );
   });
 
   it('addNewClient never copies a Telegram id into the new user', async () => {
@@ -170,9 +195,9 @@ describe('PsychologistService', () => {
     };
     jest.spyOn(service, 'getById').mockResolvedValue(psychologist as any);
     mockUsersService.getByTelegramUserName.mockResolvedValue(null);
-    mockUsersService.create.mockResolvedValue({ _id: 'new-user-id' });
+    mockUsersService.create.mockResolvedValue({ _id: userId });
 
-    await service.addNewClient('psychologist-id', {
+    await service.addNewClient(owner, {
       name: 'Client',
       contacts: [
         {
@@ -184,16 +209,22 @@ describe('PsychologistService', () => {
       ],
     });
 
-    expect(mockUsersService.create).toHaveBeenCalledWith({
-      name: 'Client',
-      contacts: [
-        {
-          network: SocialNetworks.Telegram,
-          username: 'someone',
-          hidden: false,
-        },
-      ],
-    });
+    expect(mockUsersService.create).toHaveBeenCalledWith(
+      {
+        name: 'Client',
+        contacts: [
+          {
+            network: SocialNetworks.Telegram,
+            username: 'someone',
+            hidden: false,
+          },
+        ],
+      },
+      expect.objectContaining({
+        id: expect.any(String),
+        key: expect.any(String),
+      }),
+    );
   });
 
   it('addNewClient should create a user when contacts is an empty array', async () => {
@@ -201,79 +232,39 @@ describe('PsychologistService', () => {
       clients: [],
       save: jest.fn().mockResolvedValue(undefined),
     };
-    const createdUser = { _id: 'empty-contacts-user-id' };
+    const createdUser = { _id: userId };
     jest.spyOn(service, 'getById').mockResolvedValue(psychologist as any);
     mockUsersService.getByTelegramUserName.mockResolvedValue(null);
     mockUsersService.create.mockResolvedValue(createdUser);
 
-    const result = await service.addNewClient('psychologist-id', {
+    const result = await service.addNewClient(owner, {
       name: 'Empty Contacts Client',
       contacts: [],
     });
 
     expect(result).toBe(true);
     expect(mockUsersService.getByTelegramUserName).not.toHaveBeenCalled();
-    expect(mockUsersService.create).toHaveBeenCalledWith({
-      name: 'Empty Contacts Client',
-      contacts: undefined,
-    });
-    expect(psychologist.clients).toContainEqual({
-      user: 'empty-contacts-user-id',
-      descr: '',
-      therapyRequest: undefined,
-    });
-    expect(psychologist.save).toHaveBeenCalled();
+    expect(mockUsersService.create).toHaveBeenCalledWith(
+      {
+        name: 'Empty Contacts Client',
+        contacts: undefined,
+      },
+      expect.objectContaining({
+        id: expect.any(String),
+        key: expect.any(String),
+      }),
+    );
+    expect(open).toHaveBeenCalledWith('', false, expect.any(Object));
   });
 
-  describe('client management', () => {
-    const psychologistId = '507f1f77bcf86cd799439011';
-    const userId = '507f1f77bcf86cd799439012';
-
-    function mockPsychologist(clients: unknown[]) {
-      const psychologist = {
-        _id: psychologistId,
-        clients,
-        save: jest.fn().mockResolvedValue(undefined),
-      };
-      const model = (service as any).psychologistModel;
-      model.findById.mockReturnValue({
-        populate: jest.fn().mockReturnValue({
-          exec: jest.fn().mockResolvedValue(psychologist),
-        }),
-      });
-      return psychologist;
-    }
-
-    it('deleteClient removes the client only from the caller', async () => {
-      mockPsychologist([]);
-      const model = (service as any).psychologistModel;
-      model.updateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
-
-      await expect(service.deleteClient(psychologistId, userId)).resolves.toBe(
-        true,
-      );
-      expect(model.updateOne.mock.calls[0][0]).toEqual({ _id: psychologistId });
-    });
-
-    it('deleteClient rejects invalid user ids', async () => {
-      await expect(
-        service.deleteClient(psychologistId, 'not-an-id'),
-      ).rejects.toThrow('Invalid user id');
-    });
-
-    it('addClientFromUser does not duplicate an existing client', async () => {
-      const psychologist = mockPsychologist([
-        { user: { _id: { toString: () => userId } } },
-      ]);
-      mockUsersService.getById.mockResolvedValue({
-        _id: { toString: () => userId },
-      });
-
-      await expect(
-        service.addClientFromUser(psychologistId, userId),
-      ).resolves.toBe(true);
-      expect(psychologist.clients).toHaveLength(1);
-      expect(psychologist.save).not.toHaveBeenCalled();
-    });
+  it('rejects an invalid client ID before mutation', async () => {
+    await expect(service.deleteClient(owner, 'invalid')).rejects.toThrow(
+      'Invalid user id',
+    );
+  });
+  it('uses idempotent manual admission for add-client by ID', async () => {
+    mockUsersService.getById.mockResolvedValue({ _id: userId });
+    await expect(service.addClientFromUser(owner, userId)).resolves.toBe(true);
+    expect(open).toHaveBeenCalledWith('', true);
   });
 });

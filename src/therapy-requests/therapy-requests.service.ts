@@ -1,8 +1,21 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
-import { SocialNetworks } from '@/common/enums/social-networks.enum';
-import { Contact } from '@/common/schemas/contact.schema';
+import { CourseRecords, conflict, rawId } from '@/psychologists/course-records';
+import {
+  CourseArchive,
+  courseVersion,
+  mayManage,
+  CourseActor,
+} from '@/psychologists/course-archive';
+import { RequestAcceptance } from './request-acceptance';
+import { AcceptTherapyRequestDto } from './dto/accept-therapy-request.dto';
 import { TherapyRequestFilters } from '@/common/types/therapy-request-params.types';
 import {
   safeFindParams,
@@ -44,6 +57,7 @@ const submodels = [
   'psychologist',
   {
     path: 'psychologist',
+    select: 'user currency sessionDurations education isInTheClub',
     populate: {
       path: 'user',
       model: 'User',
@@ -63,6 +77,107 @@ export class TherapyRequestsService {
     private notificationService: NotificationsService,
     private classifierService: TherapyRequestClassifierService,
   ) {}
+
+  archive() {
+    return new CourseArchive(new CourseRecords(this.therapyRequestModel.db.db));
+  }
+
+  async detail(id: string, actor: CourseActor) {
+    const doc = await this.getById(id);
+    if (!doc) throw new NotFoundException();
+    const base = doc.toObject();
+    try {
+      return {
+        ...base,
+        ...(await this.archive().detail({ requestId: id }, actor)),
+      };
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const own =
+        rawId(doc.psychologist?._id) === actor.owner &&
+        actor.roles.includes(Role.Psychologist);
+      if (
+        !own &&
+        !actor.roles.some((r) => r === Role.Editor || r === Role.Admin)
+      )
+        throw new ForbiddenException();
+      return {
+        ...base,
+        status:
+          doc.status === 'archived'
+            ? 'archived'
+            : doc.accepted
+            ? 'accepted'
+            : 'pending',
+        allowedActions:
+          doc.acceptancePending &&
+          (own ||
+            actor.roles.includes(Role.Admin) ||
+            actor.roles.includes(Role.Editor))
+            ? ['continueAcceptance']
+            : [],
+        caseCode: (error.getResponse() as { code: string }).code,
+      };
+    }
+  }
+
+  async list(
+    actor: CourseActor,
+    archived: boolean,
+    filters: TherapyRequestFilters,
+    owner?: string,
+  ) {
+    if (owner && !rawId(owner)) return [];
+    const params = { ...filters, status: archived ? 'archived' : 'open' };
+    const docs = owner
+      ? await this.getAllForPsychologist(owner, params)
+      : await this.getAll(params);
+    const counts = await new CourseRecords(
+      this.therapyRequestModel.db.db,
+    ).listLinkCounts(
+      docs.map((d) => rawId(d._id)),
+      docs.map((d) => rawId(d.clientEntryId)),
+      docs
+        .filter((d) => !d.accepted && !d.acceptancePending)
+        .map((d) => rawId(d._id)),
+    );
+    return docs.map((doc) => {
+      const row = doc.toObject(),
+        psychologist = rawId(doc.psychologist?._id);
+      const broken = doc.acceptancePending
+        ? null
+        : doc.populated('psychologist') && !psychologist
+        ? 'OWNER_MISSING'
+        : counts.requestCase(
+            rawId(doc._id),
+            rawId(doc.clientEntryId),
+            psychologist,
+            doc.accepted,
+          );
+      const allowed =
+        !broken && mayManage(actor, psychologist, doc.accepted, false);
+      return {
+        ...row,
+        ...(broken ? { caseCode: broken } : {}),
+        status: archived ? 'archived' : doc.accepted ? 'accepted' : 'pending',
+        allowedActions: doc.acceptancePending
+          ? ['continueAcceptance']
+          : allowed
+          ? [archived ? 'restore' : 'archive']
+          : [],
+        expectedVersion:
+          doc.acceptancePending || broken
+            ? undefined
+            : courseVersion(
+                doc.accepted ? 'pair' : 'pending',
+                psychologist,
+                rawId(doc._id),
+                rawId(doc.clientEntryId),
+                doc.courseRevision,
+              ),
+      };
+    });
+  }
 
   private classifySafely(
     input: Parameters<TherapyRequestClassifierService['classify']>[0],
@@ -146,7 +261,14 @@ export class TherapyRequestsService {
     params?: TherapyRequestFilters,
   ): Promise<Array<TherapyRequestDocument>> {
     const safeParams = safeFindParams(params);
-    return this.therapyRequestModel.find(safeParams).populate(submodels).exec();
+    return this.therapyRequestModel
+      .find({
+        ...safeParams,
+        status:
+          params?.status === 'archived' ? 'archived' : { $ne: 'archived' },
+      })
+      .populate(submodels)
+      .exec();
   }
 
   async getAllForPsychologist(
@@ -158,11 +280,7 @@ export class TherapyRequestsService {
       if (!validId) {
         return [];
       }
-      const safeParams = safeFindParams(params);
-      return await this.therapyRequestModel
-        .find({ psychologist: validId, ...safeParams })
-        .populate(submodels)
-        .exec();
+      return await this.getAll({ ...params, psychologist: validId });
     } catch {
       return [];
     }
@@ -297,16 +415,26 @@ export class TherapyRequestsService {
       .findOneAndUpdate(
         {
           _id: validId,
+          acceptancePending: { $ne: true },
+          status: { $ne: 'archived' },
+          ...(updateData.psychologist
+            ? { clientEntryId: null, accepted: { $ne: true } }
+            : {}),
           ...(ownPsychologistId
             ? { psychologist: valueToObjectId(ownPsychologistId) }
             : {}),
         },
-        { ...updateData, ...analyticsPatch },
+        {
+          $set: { ...updateData, ...analyticsPatch },
+          ...(updateData.psychologist ? { $unset: { lastTransition: 1 } } : {}),
+          $inc: { courseRevision: 1 },
+        },
         { new: true },
       )
       .exec();
 
     if (!updated) {
+      await this.checkMutationConflict(validId, ownPsychologistId);
       return null;
     }
 
@@ -387,82 +515,34 @@ export class TherapyRequestsService {
       analyticsReviewRequired,
     };
 
-    await this.therapyRequestModel.findByIdAndUpdate(id, patch, {
-      new: true,
-    });
+    const updated = await this.therapyRequestModel.findOneAndUpdate(
+      {
+        _id: id,
+        acceptancePending: { $ne: true },
+        status: { $ne: 'archived' },
+      },
+      patch,
+      {
+        new: true,
+      },
+    );
 
+    if (!updated) {
+      const current = await this.getById(id);
+      if (current?.acceptancePending) conflict('ACCEPTANCE_PENDING', id);
+      if (current?.status === 'archived') conflict('COURSE_ARCHIVED', id);
+    }
     return this.getById(id);
   }
 
   async acceptRequest(
     therapyRequestId: string,
     psychologistId?: string,
+    choice?: AcceptTherapyRequestDto,
   ): Promise<boolean> {
-    const validId = validateObjectId(therapyRequestId);
-    if (!validId) {
-      return false;
-    }
-
-    // Claim first so concurrent accepts cannot add the client twice.
-    const claimed = await this.therapyRequestModel
-      .findOneAndUpdate(
-        {
-          _id: validId,
-          accepted: { $ne: true },
-          psychologist: psychologistId
-            ? valueToObjectId(psychologistId)
-            : { $ne: null },
-        },
-        { $set: { accepted: true } },
-      )
-      .exec();
-    if (!claimed) {
-      return false;
-    }
-
-    let result: boolean | undefined = false;
-    try {
-      const therapyRequest = await this.getById(validId);
-      if (therapyRequest && therapyRequest.psychologist) {
-        const telegramUserFromRequest: Contact | undefined =
-          therapyRequest.contacts.find(
-            (contact) => contact.network === SocialNetworks.Telegram,
-          );
-
-        const telegramUserFromUser: Contact | undefined =
-          therapyRequest.user?.contacts.find(
-            (contact) => contact.network === SocialNetworks.Telegram,
-          );
-
-        if (
-          therapyRequest.user &&
-          telegramUserFromUser?.username === telegramUserFromRequest?.username
-        ) {
-          result = await this.psychologistService.addClientFromUser(
-            therapyRequest.psychologist._id.toString(),
-            therapyRequest.user._id.toString(),
-            therapyRequest,
-          );
-        } else {
-          result = await this.psychologistService.addNewClient(
-            therapyRequest.psychologist._id.toString(),
-            {
-              name: therapyRequest.name,
-              contacts: therapyRequest.contacts,
-            },
-            therapyRequest,
-          );
-        }
-      }
-    } finally {
-      if (!result) {
-        await this.therapyRequestModel
-          .updateOne({ _id: validId }, { $set: { accepted: false } })
-          .exec();
-      }
-    }
-
-    return !!result;
+    return new RequestAcceptance(
+      new CourseRecords(this.therapyRequestModel.db.db),
+    ).accept(therapyRequestId, psychologistId, choice);
   }
 
   // ownPsychologistId: a psychologist may only reject a request that is still
@@ -481,18 +561,47 @@ export class TherapyRequestsService {
         {
           _id: validId,
           accepted: { $ne: true },
+          acceptancePending: { $ne: true },
+          status: { $ne: 'archived' },
           ...(ownPsychologistId
             ? { psychologist: valueToObjectId(ownPsychologistId) }
             : {}),
         },
-        { $unset: { psychologist: 1 } },
+        {
+          $unset: { psychologist: 1, lastTransition: 1 },
+          $inc: { courseRevision: 1 },
+        },
       )
       .exec();
 
+    if (!rejected) await this.checkMutationConflict(validId, ownPsychologistId);
     return !!rejected;
   }
 
+  private async checkMutationConflict(id: string, owner?: string) {
+    const blocked = await this.therapyRequestModel.exists({
+      _id: id,
+      ...(owner ? { psychologist: owner } : {}),
+      $or: [
+        { status: 'archived' },
+        { accepted: true },
+        { acceptancePending: true },
+        { clientEntryId: { $ne: null } },
+      ],
+    });
+    if (blocked) conflict('COURSE_PROTECTED', id);
+  }
+
   async remove(id: string): Promise<boolean> {
-    return !!(await this.therapyRequestModel.findByIdAndRemove(id));
+    if (!validateObjectId(id)) return false;
+    const removed = await this.therapyRequestModel.findOneAndDelete({
+      _id: id,
+      acceptancePending: { $ne: true },
+      status: { $ne: 'archived' },
+      clientEntryId: null,
+      accepted: { $ne: true },
+    });
+    if (!removed) await this.checkMutationConflict(id);
+    return !!removed;
   }
 }

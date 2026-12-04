@@ -243,6 +243,18 @@ function findDeterministicClientRequest(psychologist, session) {
   const matchingClients = (psychologist?.clients || []).filter(
     (entry) => idToString(entry.user) === idToString(session.client),
   );
+  // Once a roster has course identities, its present link cannot prove
+  // attribution of an earlier unlinked meeting (including a manual attachment).
+  if (
+    matchingClients.length > 1 ||
+    session.clientEntryId ||
+    matchingClients.some((entry) => entry.clientEntryId)
+  ) {
+    return {
+      status: matchingClients.length > 1 ? 'ambiguous' : 'unlinked',
+      therapyRequest: undefined,
+    };
+  }
   const matchingRequestIds = matchingClients
     .map((entry) => entry.therapyRequest)
     .filter(Boolean)
@@ -302,7 +314,11 @@ async function processSessions({ collections, options, stats }) {
       stats.sessions.linkable += 1;
       operations.push({
         updateOne: {
-          filter: { _id: session._id },
+          filter: {
+            _id: session._id,
+            therapyRequest: null,
+            clientEntryId: null,
+          },
           update: { $set: { therapyRequest: link.therapyRequest } },
         },
       });

@@ -92,6 +92,14 @@ The WS gateway is **pull-based** — clients request data via socket events; the
 
 ## Module Structure
 
+- Every writer of `Psychologist.clients` must use raw entry identity and the
+  `CourseOpening` generation/operation fence for that psychologist and user.
+  Single-document manual admission checks the generation and increments it in
+  the write. Multi-document opening commands persist their intent, resume the
+  same IDs and release only their own fence. Historical preparation uses
+  array snapshot CAS. See `docs/prepare-client-entries.md`.
+
+
 - Preview cancellation is execution state, separate from ordering identity. Propagate disconnect signals through preview admission and cursor cleanup; only typed overload/deadline failures permit public Default fallback.
 
 

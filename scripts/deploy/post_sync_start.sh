@@ -26,6 +26,9 @@ require_env \
   REMOTE_TARGET \
   REMOTE_UPLOADS_PATH
 
+# Installed by the operator outside the replaceable application directory before cutover.
+marker="${REMOTE_TARGET%/}.course-cutover"
+[[ -f "$marker" && ! -L "$marker" && $(cat -- "$marker") == "course-schema-v1 ${REMOTE_TARGET%/}" ]] || { echo "Course cutover interlock missing or invalid" >&2; exit 1; }
 cd "${REMOTE_TARGET}"
 ensure_uploads_path "${REMOTE_UPLOADS_PATH}"
 ensure_uploads_link "${REMOTE_TARGET}" "${REMOTE_UPLOADS_PATH}" "deploy"

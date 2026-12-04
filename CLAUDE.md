@@ -73,6 +73,14 @@ export enum Role {
 Default role for new users is `Role.User`.
 
 ### Database Schema Architecture
+
+- Every writer of `Psychologist.clients` must use raw entry identity and the
+  `CourseOpening` generation/operation fence for that psychologist and user.
+  Single-document manual admission checks the generation and increments it in
+  the write. Multi-document opening commands persist their intent, resume the
+  same IDs and release only their own fence. Historical preparation uses
+  array snapshot CAS. See `docs/prepare-client-entries.md`.
+
 All entities use Mongoose schemas with two types:
 1. **Mongoose Schemas**: Data models (e.g., `user.schema.ts`, `psychologist.schema.ts`)
 2. **Joi Validation Schemas**: Request validation (prefixed with `joi.`, e.g., `joi.create-user.schema.ts`)

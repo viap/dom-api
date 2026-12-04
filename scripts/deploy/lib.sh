@@ -283,9 +283,7 @@ pm2_cutover_domapi() {
   echo "Cutting over domApi with PM2..."
   if pm2 describe domApi >/dev/null 2>&1; then
     pm2 delete domApi
-    pm2 start ecosystem.config.js --only domApi
-  else
-    pm2 start ecosystem.config.js --only domApi || pm2 start npm --name domApi -- start
   fi
+  pm2 start ecosystem.config.js --only domApi
 }
 
