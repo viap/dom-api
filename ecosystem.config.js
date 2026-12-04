@@ -10,7 +10,8 @@ module.exports = {
       autorestart: true,
       watch: false,
       max_memory_restart: '1G',
-      env: {},
+      args: '--course-production',
+      env: { COURSE_LAUNCH_MODE: 'prepared' },
       // Restart settings: back off exponentially (up to 15s between tries)
       // instead of giving up after a short crash loop; 1000 unstable restarts
       // cover hours of a dependency outage before pm2 stops trying.

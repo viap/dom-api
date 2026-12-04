@@ -42,7 +42,9 @@ jobs:
       - name: Run unit tests
         run: npm run test
 
-      - name: Run script tests
+      - name: Run script tests including Docker recovery and TLS
+        env:
+          COURSE_RECOVERY_DOCKER: '1'
         run: npm run test:scripts
 
       - name: Run e2e tests
@@ -76,6 +78,7 @@ jobs:
           directory: 'config/'
           fail_on_empty: true
           envkey_NODE_ENV: prod
+          envkey_COURSE_LAUNCH_MODE: prepared
           envkey_PORT: ${{secrets.PORT}}
           envkey_WEBSOCKET_PORT: ${{secrets.WEBSOCKET_PORT}}
           envkey_CORS_ORIGINS: ${{secrets.CORS_ORIGINS}}
@@ -88,6 +91,11 @@ jobs:
           envkey_WEB_CLIENT_NAME: ${{secrets.WEB_CLIENT_NAME}}
           envkey_WEB_CLIENT_PASSWORD: ${{secrets.WEB_CLIENT_PASSWORD}}
           envkey_MONGO_URL: ${{secrets.MONGO_URL}}
+          envkey_COURSE_EXPECT_DB: ${{secrets.COURSE_EXPECT_DB}}
+          envkey_COURSE_EXPECT_HOST: ${{secrets.COURSE_EXPECT_HOST}}
+          envkey_COURSE_EXPECT_PROFILE_UUID: ${{secrets.COURSE_EXPECT_PROFILE_UUID}}
+          envkey_COURSE_MIGRATION_KEY: ${{secrets.COURSE_MIGRATION_KEY}}
+          envkey_COURSE_READY_FILE: ${{secrets.COURSE_READY_FILE}}
           envkey_MONGO_DBNAME: ${{secrets.MONGO_DBNAME}}
           envkey_MONGO_INITDB_ROOT_USERNAME: ${{secrets.MONGO_INITDB_ROOT_USERNAME}}
           envkey_MONGO_INITDB_ROOT_PASSWORD: ${{secrets.MONGO_INITDB_ROOT_PASSWORD}}
@@ -115,6 +123,8 @@ jobs:
             [ -n "$REMOTE_TARGET" ] || { echo "REMOTE_TARGET secret is missing"; exit 1; }
             REMOTE_UPLOADS_PATH="${{secrets.REMOTE_UPLOADS_PATH}}"
             [ -n "${REMOTE_UPLOADS_PATH}" ] || { echo "REMOTE_UPLOADS_PATH secret is missing"; exit 1; }
+            marker="${REMOTE_TARGET%/}.course-cutover"
+            [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat -- "$marker")" = "course-schema-v1 ${REMOTE_TARGET%/}" ] || { echo "Course cutover interlock missing or invalid" >&2; exit 1; }
             mkdir -p "$REMOTE_TARGET"
             if [ ! -d "${REMOTE_UPLOADS_PATH}" ]; then
               echo "Creating REMOTE_UPLOADS_PATH directory..."
@@ -212,8 +222,7 @@ jobs:
           echo "Branch: ${{ github.ref_name }}"
           echo "Commit: ${{ github.sha }}"
           echo "Failed at: $(date)"
-          echo "Please check logs and consider rollback if necessary"
-          echo "Manual rollback can be triggered with: gh workflow run deployment.yml"
+          echo "Keep writers fenced and follow docs/prepare-client-entries.md"
 
       - name: Create deployment summary
         if: always()
@@ -240,7 +249,7 @@ jobs:
             echo "**Troubleshooting steps:**" >> $GITHUB_STEP_SUMMARY
             echo "1. Review the workflow logs above for error details" >> $GITHUB_STEP_SUMMARY
             echo "2. Check server logs via SSH if needed" >> $GITHUB_STEP_SUMMARY
-            echo "3. Consider running a manual rollback if necessary" >> $GITHUB_STEP_SUMMARY
+            echo "3. Follow the course cutover recovery boundaries in docs/prepare-client-entries.md" >> $GITHUB_STEP_SUMMARY
             echo "4. Verify the build was successful in the test job" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -250,14 +259,7 @@ jobs:
     if: ${{ always() && needs.deploy.result == 'failure' && needs.deploy.outputs.rollback_required == 'true' }}
     needs: deploy
     steps:
-      - name: Rollback to previous deployment
-        uses: fifsky/ssh-action@58b3c484be9c20cf118fd3b939a6d2cb3c769512 # v0.0.6
-        with:
-          command: |
-            export PORT="${{secrets.PORT}}"
-            export REMOTE_TARGET="${{secrets.REMOTE_TARGET}}"
-            export REMOTE_UPLOADS_PATH="${{secrets.REMOTE_UPLOADS_PATH}}"
-            bash "${REMOTE_TARGET}/scripts/deploy/rollback.sh"
-          host: ${{secrets.REMOTE_HOST}}
-          user: ${{secrets.REMOTE_USER}}
-          key: ${{secrets.SSH_PRIVATE_KEY}}
+      - name: Require operator recovery for the course cutover
+        run: |
+          echo "Automatic binary rollback disabled. Keep writers fenced and follow docs/prepare-client-entries.md." >&2
+          exit 1

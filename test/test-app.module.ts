@@ -14,12 +14,11 @@ import { RolesModule } from '../src/roles/roles.module';
 import { TherapyRequestsModule } from '../src/therapy-requests/therapy-requests.module';
 import { TherapySessionsModule } from '../src/therapy-sessions/therapy-sessions.module';
 import { UsersModule } from '../src/users/users.module';
-import { cwd } from 'process';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
-      envFilePath: cwd() + '/config/.env',
+      ignoreEnvFile: true,
       isGlobal: true,
     }),
     ThrottlerModule.forRoot([{ ttl: 60000, limit: 300 }]),

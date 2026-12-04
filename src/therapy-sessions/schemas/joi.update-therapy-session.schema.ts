@@ -4,6 +4,7 @@ import { joiPriceSchema } from '@/common/schemas/joi.price.schema';
 
 export const joiUpdateTherapySessionSchema = Joi.object({
   dateTime: Joi.number(),
+  clientEntryId: joiObjectId.lowercase().optional(),
   therapyRequest: joiObjectId.allow(null).optional(),
   duration: Joi.number(),
   price: joiPriceSchema,

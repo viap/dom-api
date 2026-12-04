@@ -2,9 +2,22 @@ import { NestFactory } from '@nestjs/core';
 import { join } from 'path';
 import { static as serveStatic } from 'express';
 import { parseCorsOrigins } from '@/common/utils/web-origin';
-import { AppModule } from './app.module';
+import { existsSync } from 'node:fs';
+import {
+  startupReadiness,
+  safeMessage,
+} from './psychologists/course-migration-cli';
 
 async function bootstrap() {
+  if (existsSync('config/.env')) process.loadEnvFile('config/.env');
+  try {
+    await startupReadiness();
+  } catch (error) {
+    console.error(safeMessage(error));
+    process.exitCode = 1;
+    return;
+  }
+  const { AppModule } = await import('./app.module');
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
   app.getHttpAdapter().getInstance().set('trust proxy', 1);
