@@ -3,6 +3,8 @@ import { PsychologistDocument } from '../../psychologists/schemas/psychologist.s
 import mongoose, { Document } from 'mongoose';
 import { Contact, contactSchema } from '@/common/schemas/contact.schema';
 import { UserDocument } from '@/users/schemas/user.schema';
+import { idCollation } from '@/psychologists/course-records';
+import { isLegacyCourseSchema } from '@/psychologists/course-runtime';
 import {
   TherapyRequestCategory,
   TherapyRequestClientGender,
@@ -14,6 +16,15 @@ import {
 
 @Schema({ timestamps: true })
 export class TherapyRequest {
+  @Prop() clientEntryId?: string;
+  @Prop() acceptancePending?: boolean;
+  @Prop() courseRevision?: number;
+  @Prop({ type: Object, select: false }) acceptance?: Record<string, unknown>;
+  @Prop() status?: string;
+  @Prop() transitionedAt?: Date;
+  @Prop({ type: Array, select: false, default: undefined }) history?: unknown[];
+  @Prop({ type: Object, select: false }) lastTransition?: object;
+
   @Prop({ required: true })
   name: string;
 
@@ -71,3 +82,14 @@ schemaTherapyRequest.index({ accepted: 1, createdAt: 1 });
 schemaTherapyRequest.index({ createdAt: 1 });
 schemaTherapyRequest.index({ clientGender: 1, createdAt: 1 });
 schemaTherapyRequest.index({ requestCategory: 1, createdAt: 1 });
+
+if (!isLegacyCourseSchema()) {
+  schemaTherapyRequest.index(
+    { clientEntryId: 1 },
+    { sparse: true, collation: idCollation, name: 'course_reverse_ci' },
+  );
+  schemaTherapyRequest.index(
+    { 'acceptance.owner': 1, 'acceptance.userId': 1 },
+    { partialFilterExpression: { acceptancePending: true } },
+  );
+}

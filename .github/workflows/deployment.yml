@@ -212,8 +212,7 @@ jobs:
           echo "Branch: ${{ github.ref_name }}"
           echo "Commit: ${{ github.sha }}"
           echo "Failed at: $(date)"
-          echo "Please check logs and consider rollback if necessary"
-          echo "Manual rollback can be triggered with: gh workflow run deployment.yml"
+          echo "Keep writers fenced and follow the recovery instructions in docs/course-migration-recovery.md."
 
       - name: Create deployment summary
         if: always()
@@ -240,7 +239,7 @@ jobs:
             echo "**Troubleshooting steps:**" >> $GITHUB_STEP_SUMMARY
             echo "1. Review the workflow logs above for error details" >> $GITHUB_STEP_SUMMARY
             echo "2. Check server logs via SSH if needed" >> $GITHUB_STEP_SUMMARY
-            echo "3. Consider running a manual rollback if necessary" >> $GITHUB_STEP_SUMMARY
+            echo "3. Follow the recovery instructions in docs/course-migration-recovery.md" >> $GITHUB_STEP_SUMMARY
             echo "4. Verify the build was successful in the test job" >> $GITHUB_STEP_SUMMARY
           fi
 
@@ -250,14 +249,7 @@ jobs:
     if: ${{ always() && needs.deploy.result == 'failure' && needs.deploy.outputs.rollback_required == 'true' }}
     needs: deploy
     steps:
-      - name: Rollback to previous deployment
-        uses: fifsky/ssh-action@58b3c484be9c20cf118fd3b939a6d2cb3c769512 # v0.0.6
-        with:
-          command: |
-            export PORT="${{secrets.PORT}}"
-            export REMOTE_TARGET="${{secrets.REMOTE_TARGET}}"
-            export REMOTE_UPLOADS_PATH="${{secrets.REMOTE_UPLOADS_PATH}}"
-            bash "${REMOTE_TARGET}/scripts/deploy/rollback.sh"
-          host: ${{secrets.REMOTE_HOST}}
-          user: ${{secrets.REMOTE_USER}}
-          key: ${{secrets.SSH_PRIVATE_KEY}}
+      - name: Require operator recovery
+        run: |
+          echo "Automatic binary rollback disabled. Keep writers fenced and follow docs/course-migration-recovery.md." >&2
+          exit 1

@@ -1,9 +1,14 @@
+import type { Response } from 'express';
 import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
 import {
   Body,
   Controller,
   Delete,
   Get,
+  Header,
+  Res,
+  Query,
+  ForbiddenException,
   HttpCode,
   HttpStatus,
   Param,
@@ -21,7 +26,11 @@ import { CreatePsychologistDto } from './dto/create-psychologist.dto';
 import { EditMyClientDto } from './dto/edit-my-client.dto';
 import { UpdatePsychologistDto } from './dto/update-psychologist.dto';
 import { PsychologistsService } from './psychologists.service';
-import { Client } from './schemas/clients.schema';
+import { ArchiveCommand } from './course-archive';
+import {
+  archiveSchema,
+  restoreSchema,
+} from './schemas/joi.course-transition.schema';
 import { joiCreateNewClientSchema } from './schemas/joi.create-new-client.schema';
 import { joiCreatePsychologistSchema } from './schemas/joi.create-psychologist.schema';
 import { joiEditMyClientSchema } from './schemas/joi.edit-my-client.schema';
@@ -53,11 +62,90 @@ export class PsychologistsController {
   @Roles(Role.Psychologist)
   async getClients(
     @Request() request: EnhancedRequest,
-  ): Promise<Array<Client>> {
-    const psychologist = await this.getMe(request);
-    if (psychologist) {
-      return this.psychologistService.getClients(psychologist._id.toString());
-    }
+    @Res({ passthrough: true }) response: Response,
+    @Query('status') status?: string,
+  ) {
+    const profile = await this.getMe(request);
+    const rows = profile
+      ? await this.psychologistService.getClients(
+          String(profile._id),
+          status === 'archived',
+        )
+      : [];
+    response.setHeader('X-Total-Count', String(rows.length));
+    return rows;
+  }
+
+  private async personal(req: EnhancedRequest) {
+    const profile = await this.getMe(req);
+    if (!profile) throw new ForbiddenException();
+    return { ...req.userContext, owner: String(profile._id) };
+  }
+
+  @Get('me/clients/:entryId')
+  @Header('Cache-Control', 'private, no-store')
+  @Roles(Role.Psychologist)
+  async detail(
+    @Request() req: EnhancedRequest,
+    @Param('entryId') entryId: string,
+  ) {
+    const actor = await this.personal(req);
+    return this.psychologistService.clientDetail(actor.owner, entryId, actor);
+  }
+
+  @Post('me/clients/:entryId/archive')
+  @HttpCode(200)
+  @Roles(Role.Psychologist)
+  async archive(
+    @Request() req: EnhancedRequest,
+    @Param('entryId') entryId: string,
+    @Body(new JoiValidationPipe(archiveSchema)) dto: ArchiveCommand,
+  ) {
+    const actor = await this.personal(req);
+    return this.psychologistService
+      .archive()
+      .transition({ owner: actor.owner, entryId }, actor, 'archive', dto);
+  }
+
+  @Post('me/clients/:entryId/restore')
+  @HttpCode(200)
+  @Roles(Role.Psychologist)
+  async restore(
+    @Request() req: EnhancedRequest,
+    @Param('entryId') entryId: string,
+    @Body(new JoiValidationPipe(restoreSchema))
+    dto: Pick<ArchiveCommand, 'expectedVersion'>,
+  ) {
+    const actor = await this.personal(req);
+    return this.psychologistService
+      .archive()
+      .transition({ owner: actor.owner, entryId }, actor, 'restore', dto);
+  }
+
+  @Put('me/clients/:entryId')
+  @Roles(Role.Psychologist)
+  async editEntry(
+    @Request() req: EnhancedRequest,
+    @Param('entryId') entryId: string,
+    @Body(new JoiValidationPipe(joiEditMyClientSchema)) dto: EditMyClientDto,
+  ) {
+    return this.psychologistService.mutateEntry(
+      (await this.personal(req)).owner,
+      entryId,
+      dto,
+    );
+  }
+
+  @Delete('me/clients/:entryId')
+  @Roles(Role.Psychologist)
+  async deleteEntry(
+    @Request() req: EnhancedRequest,
+    @Param('entryId') entryId: string,
+  ) {
+    return this.psychologistService.mutateEntry(
+      (await this.personal(req)).owner,
+      entryId,
+    );
   }
 
   @Get(':id')

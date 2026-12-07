@@ -6,6 +6,10 @@ import {
 } from '@/common/utils/mongo-sanitizer';
 import { escapeRegExp } from '@/common/utils/escape-regexp';
 import { normalizeLogin } from '@/common/utils/normalize-login';
+import {
+  isLegacyCourseSchema,
+  withLegacyRosterWrite,
+} from '@/psychologists/course-runtime';
 import { Role } from '@/roles/enums/roles.enum';
 import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -270,8 +274,12 @@ export class UsersService {
     }
     return await this.userModel
       .findOne({
-        'contacts.username': sanitizedTelegramUserName,
-        'contacts.network': SocialNetworks.Telegram,
+        contacts: {
+          $elemMatch: {
+            username: sanitizedTelegramUserName,
+            network: SocialNetworks.Telegram,
+          },
+        },
       })
       .exec();
   }
@@ -308,7 +316,10 @@ export class UsersService {
     return mongoError.code === 11000 && !!mongoError.keyPattern?.login;
   }
 
-  async create(createData: CreateUserDto): Promise<UserDocument> {
+  async create(
+    createData: CreateUserDto,
+    manual?: { id: string; key: string },
+  ): Promise<UserDocument> {
     const userData = { ...createData };
     if (userData.login) {
       userData.login = normalizeLogin(userData.login);
@@ -322,7 +333,15 @@ export class UsersService {
     }
 
     try {
-      return await this.userModel.create(userData);
+      return await this.userModel.create({
+        ...userData,
+        ...(manual
+          ? {
+              _id: new Types.ObjectId(manual.id),
+              manualCreationKey: manual.key,
+            }
+          : {}),
+      });
     } catch (error) {
       if (this.isMongoDuplicateLoginError(error)) {
         throw new ConflictException('User with this login already exists');
@@ -404,10 +423,63 @@ export class UsersService {
   }
 
   async remove(id: string): Promise<UserDocument | null> {
-    const validId = validateObjectId(id);
+    const validId = validateObjectId(id)?.toLowerCase();
     if (!validId) {
       return null;
     }
-    return this.userModel.findByIdAndRemove(validId);
+    return isLegacyCourseSchema()
+      ? withLegacyRosterWrite(() => this.removeWithCourseChecks(validId))
+      : this.removeWithCourseChecks(validId);
+  }
+
+  private async removeWithCourseChecks(validId: string) {
+    const account = await this.userModel
+      .findById(validId)
+      .select('+courseUseVersion');
+    if (!account) return null;
+    const pending = await this.userModel.db
+      .collection('therapyrequests')
+      .findOne(
+        {
+          acceptancePending: true,
+          $or: [
+            { 'acceptance.userId': validId },
+            { 'acceptance.ownerUserId': validId },
+          ],
+        },
+        { projection: { _id: 1 } },
+      );
+    const accountRefs = [validId, new Types.ObjectId(validId)];
+    const course = await this.userModel.db.collection('psychologists').findOne(
+      {
+        $or: [
+          { ['manualIntents.' + validId + '.client']: validId },
+          {
+            user: { $in: accountRefs },
+            manualIntents: { $type: 'object', $nin: [{}] },
+          },
+          { 'clients.user': { $in: accountRefs } },
+          { user: { $in: accountRefs }, 'clients.0': { $exists: true } },
+        ],
+      },
+      { projection: { _id: 1 }, collation: { locale: 'en', strength: 2 } },
+    );
+    if (pending || course)
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'COURSE_PROTECTED',
+        targetId: validId,
+      });
+    const deleted = await this.userModel.findOneAndDelete(
+      { _id: validId, courseUseVersion: account.courseUseVersion ?? null },
+      { includeResultMetadata: false },
+    );
+    if (!deleted)
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'COURSE_PROTECTED',
+        targetId: validId,
+      });
+    return deleted;
   }
 }

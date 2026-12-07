@@ -2,9 +2,25 @@ import { NestFactory } from '@nestjs/core';
 import { join } from 'path';
 import { static as serveStatic } from 'express';
 import { parseCorsOrigins } from '@/common/utils/web-origin';
-import { AppModule } from './app.module';
+import { existsSync } from 'node:fs';
+import { startupReadiness } from './psychologists/course-schema-version';
+import { useLegacyCourseSchema } from './psychologists/course-runtime';
+import { MigrationError } from './psychologists/course-migration-snapshot';
 
 async function bootstrap() {
+  if (existsSync('config/.env')) process.loadEnvFile('config/.env');
+  try {
+    useLegacyCourseSchema((await startupReadiness(true)) === 'legacy');
+  } catch (error) {
+    console.error(
+      error instanceof MigrationError
+        ? error.message
+        : 'COURSE_SCHEMA_UNAVAILABLE',
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const { AppModule } = await import('./app.module');
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
   app.getHttpAdapter().getInstance().set('trust proxy', 1);

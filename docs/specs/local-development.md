@@ -10,7 +10,7 @@
 
 ## Recommended backend env baseline
 
-Use `dom-api/config/.env` for local development.
+Copy `config/.env.example` to `config/.env` in the API checkout. Use local-only JWT and API client secrets.
 
 Baseline local values:
 
@@ -19,7 +19,7 @@ NODE_ENV=dev
 PORT=3003
 WEBSOCKET_PORT=3004
 CORS_ORIGINS=http://localhost:3000-3999
-PUBLIC_WEB_URL=https://psydom.org
+PUBLIC_WEB_URL=http://127.0.0.1:3006
 TELEGRAM_BOT_USERNAME=PsyDom_Tbilisi_Test_bot
 
 JWT_SECRET=your-strong-jwt-secret-key-min-32-chars-abcdef123456789
@@ -28,30 +28,27 @@ BOT_CLIENT_PASSWORD=Knock-Knock-Bot
 WEB_CLIENT_NAME=domWeb
 WEB_CLIENT_PASSWORD=Knock-Knock-Web
 
-MONGO_URL=mongodb://localhost:27017
-MONGO_DBNAME=domData
-MONGO_INITDB_ROOT_USERNAME=root
-MONGO_INITDB_ROOT_PASSWORD=example
+MONGO_URL=mongodb://127.0.0.1:27028
+MONGO_DBNAME=dom_course_dev
 ```
 
 Notes:
 
 - `CORS_ORIGINS` accepts comma-separated exact origins. Only `NODE_ENV=dev` expands `http://localhost:3000-3999` to include HTTP on `localhost` for ports 3000 through 3999 inclusive.
-- `PUBLIC_WEB_URL` is required and must contain only a Telegram-compatible site HTTP(S) origin. It is used for both the linked site address and administrator application deep link; local and production use `https://psydom.org`.
+- `PUBLIC_WEB_URL` is required and must contain only a Telegram-compatible site HTTP(S) origin. It supplies the linked site address and administrator application deep link. The synthetic local example uses numeric loopback. Production uses `https://psydom.org`.
 - `TELEGRAM_BOT_USERNAME` must match the username returned by Telegram for the `TOKEN` configured in `/Users/mr.blood/Projects/DOM/dom-bot/config/.env`, without the leading `@`. The API uses it to build public application-link deep links.
 - `APPLICATION_MESSAGING_ENABLED` defaults to `false`. Set it to `true` only when testing the Stage 5 application-scoped bot queue and exact-reply flow with the matching `dom-bot`; keep it off until real Telegram acceptance is complete.
-- With this standard local value, `Открыть заявку` points to the production admin and cannot resolve a local application ID. This limitation is intentional while one origin supplies both notification links.
-- For a temporary same-machine Telegram Desktop end-to-end check, use `PUBLIC_WEB_URL=http://127.0.0.1:3006` and temporarily add `http://127.0.0.1:3006` to `CORS_ORIGINS`. Both the site link and application link will point to loopback, and the browser may require a separate login from `localhost`.
+- For a same-machine Telegram Desktop check, add `http://127.0.0.1:3006` to `CORS_ORIGINS` and sign in on that origin.
 - `CORS_ORIGINS` values must not include paths (e.g. `/ru/login`) or trailing slashes. A trailing slash on `PUBLIC_WEB_URL` is accepted and normalized.
 - Multi-origin example: `CORS_ORIGINS=http://localhost:3000-3999,https://dom.example.com`
 - Empty/missing `CORS_ORIGINS` falls back to `http://localhost:3006`.
-- Telegram does not render `localhost` as a notification link. Use `https://psydom.org` for the standard local smoke check; use numeric loopback only for the temporary same-machine Telegram Desktop flow above.
+- The local launch requires an unauthenticated standalone at `mongodb://127.0.0.1:<port>`. Leave both `MONGO_INITDB_ROOT_*` variables unset. Use `dom_course_dev` or `dom_course_dev_` followed by 24 lowercase hex digits. Use synthetic data only.
 - Keep real production/staging secrets out of local env files.
 
 ## Startup steps
 
 1. In `/Users/mr.blood/Projects/DOM/dom-api`, install dependencies with `npm install`.
-2. Ensure MongoDB is reachable with values from `config/.env`.
+2. Start the dedicated standalone once with `docker run -d --name dom-course-dev -p 127.0.0.1:27028:27017 mongo:7`. On later runs use `docker start dom-course-dev` if it has stopped.
 3. Start the API with `npm run start:dev`.
 4. Verify health endpoint at `http://localhost:3003/auth/ping`.
 
@@ -61,9 +58,8 @@ Notes:
 # Run backend in watch mode
 npm run start:dev
 
-# Build and run production build locally
+# Build the compiled API
 npm run build
-npm run start:prod
 
 # Quality checks
 npm run lint
@@ -71,14 +67,11 @@ npm run test
 npm run test:e2e
 npm run test:cov
 
-# Mongo-backed e2e with the standard authenticated local dom-db
-MONGO_TEST_URL='mongodb://root:example@127.0.0.1:27017/dom_recurring_event_race_test?authSource=admin' npm run test:e2e
+# Mongo-backed e2e on the dedicated standalone
+MONGO_TEST_URL='mongodb://127.0.0.1:27028/dom_recurring_event_race_test' npm run test:e2e
 ```
 
-Replace `root:example` with the local `MONGO_INITDB_ROOT_USERNAME` and
-`MONGO_INITDB_ROOT_PASSWORD` values when they differ from the baseline above.
-`MONGO_TEST_URL` must target a loopback MongoDB server and an explicitly named
-test database; the Mongo-backed suite drops that database after the run.
+Use an explicitly named disposable test database on loopback. Mongo-backed tests can drop it. The production entry point checks the compatible schema version in MongoDB. The [migration runbook](../prepare-client-entries.md) explains how the operator publishes that version.
 
 ## Common local pitfalls and quick checks
 
@@ -87,7 +80,7 @@ test database; the Mongo-backed suite drops that database after the run.
   - hit `GET /auth/ping`
 - Mongo connection errors:
   - verify local Mongo process
-  - verify `MONGO_URL`, `MONGO_DBNAME`, and credentials
+  - verify the numeric loopback URI, dedicated database name and absence of Mongo credentials
 - CORS issues from frontend:
   - confirm `CORS_ORIGINS` includes the frontend origin or the matching localhost range
   - if deployed frontend uses IP/domain origin, include that exact origin with scheme and port

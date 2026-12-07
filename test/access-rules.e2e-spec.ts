@@ -73,6 +73,22 @@ function model(handlers: Record<string, (...args: any[]) => unknown> = {}) {
       get(_target, prop) {
         // Not thenable, or Nest would await the provider value forever.
         if (prop === 'then' || typeof prop === 'symbol') return undefined;
+        if (prop === 'db')
+          return {
+            db: {
+              collection: (name: string) => ({
+                findOne: async () =>
+                  name === 'therapyrequests'
+                    ? { _id: REQUEST_OF_P2, psychologist: P2, accepted: false }
+                    : name === 'psychologists'
+                    ? { _id: P2, user: P2_USER }
+                    : name === 'users'
+                    ? { _id: P2_USER }
+                    : null,
+                aggregate: () => ({ toArray: async () => [] }),
+              }),
+            },
+          };
         const handler = handlers[prop];
         return (...args: unknown[]) =>
           query(handler ? handler(...args) : prop === 'find' ? [] : null);
@@ -113,7 +129,11 @@ describe('Access rules (e2e)', () => {
         model({
           findById: (requestId: string) =>
             requestId === REQUEST_OF_P2
-              ? { _id: REQUEST_OF_P2, psychologist: P2 }
+              ? {
+                  _id: REQUEST_OF_P2,
+                  psychologist: P2,
+                  toObject: () => ({ _id: REQUEST_OF_P2, psychologist: P2 }),
+                }
               : null,
         }),
       ],

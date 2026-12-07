@@ -33,9 +33,13 @@ export class User {
   })
   contacts: Array<Contact>;
 
+  @Prop({ select: false }) manualCreationKey?: string;
+
   // Telegram login identity. Written only by Telegram login (new accounts, or
   // claimed by a legacy account on its first login); not part of any API
   // input schema, so profile edits cannot move a login to another account.
+  @Prop({ select: false }) courseUseVersion?: number;
+
   @Prop()
   telegramId?: string;
 }
@@ -46,6 +50,7 @@ export const userSchema = SchemaFactory.createForClass(User);
 userSchema.set('toJSON', {
   transform: function (_, ret) {
     delete ret.password;
+    delete ret.manualCreationKey;
     return ret;
   },
 });

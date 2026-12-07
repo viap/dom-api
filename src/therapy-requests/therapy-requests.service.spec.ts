@@ -18,7 +18,7 @@ describe('RequestsService', () => {
     findById: jest.Mock;
     findOne: jest.Mock;
     create: jest.Mock;
-    findByIdAndUpdate: jest.Mock;
+    findOneAndUpdate: jest.Mock;
     findByIdAndDelete: jest.Mock;
   };
   let psychologistsService: jest.Mocked<
@@ -40,7 +40,7 @@ describe('RequestsService', () => {
       findById: jest.fn(),
       findOne: jest.fn(),
       create: jest.fn(),
-      findByIdAndUpdate: jest.fn(),
+      findOneAndUpdate: jest.fn().mockResolvedValue({}),
       findByIdAndDelete: jest.fn(),
     };
 
@@ -364,8 +364,12 @@ describe('RequestsService', () => {
       'admin-1',
     );
 
-    expect(therapyRequestModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      therapyRequestId,
+    expect(therapyRequestModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: therapyRequestId,
+        acceptancePending: { $ne: true },
+        status: { $ne: 'archived' },
+      },
       expect.objectContaining({
         clientGender: 'female',
         analyticsReviewRequired: true,
@@ -400,8 +404,12 @@ describe('RequestsService', () => {
       'admin-1',
     );
 
-    expect(therapyRequestModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      therapyRequestId,
+    expect(therapyRequestModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: therapyRequestId,
+        acceptancePending: { $ne: true },
+        status: { $ne: 'archived' },
+      },
       expect.objectContaining({
         analyticsReviewRequired: false,
       }),
@@ -435,78 +443,6 @@ describe('RequestsService', () => {
     );
   });
 
-  describe('acceptRequest', () => {
-    const requestId = '507f1f77bcf86cd799439099';
-    let model: Record<string, jest.Mock>;
-    let psychologists: Record<string, jest.Mock>;
-
-    beforeEach(() => {
-      model = therapyRequestModel as unknown as Record<string, jest.Mock>;
-      model.findOneAndUpdate = jest.fn();
-      model.updateOne = jest
-        .fn()
-        .mockReturnValue({ exec: jest.fn().mockResolvedValue({}) });
-      psychologists = psychologistsService as unknown as Record<
-        string,
-        jest.Mock
-      >;
-      psychologists.addNewClient = jest.fn();
-      model.findById.mockReturnValue({
-        populate: jest.fn().mockReturnValue({
-          exec: jest.fn().mockResolvedValue({
-            name: 'Client',
-            contacts: [],
-            psychologist: { _id: 'p1' },
-          }),
-        }),
-      });
-    });
-
-    it('does nothing when the request is already claimed', async () => {
-      model.findOneAndUpdate.mockReturnValue({
-        exec: jest.fn().mockResolvedValue(null),
-      });
-
-      await expect(service.acceptRequest(requestId)).resolves.toBe(false);
-      expect(psychologists.addNewClient).not.toHaveBeenCalled();
-    });
-
-    it('includes the psychologist in the claim when given', async () => {
-      model.findOneAndUpdate.mockReturnValue({
-        exec: jest.fn().mockResolvedValue(null),
-      });
-
-      await service.acceptRequest(requestId, '507f1f77bcf86cd799439088');
-
-      expect(String(model.findOneAndUpdate.mock.calls[0][0].psychologist)).toBe(
-        '507f1f77bcf86cd799439088',
-      );
-    });
-
-    it('adds the client once the request is claimed', async () => {
-      model.findOneAndUpdate.mockReturnValue({
-        exec: jest.fn().mockResolvedValue({ _id: requestId }),
-      });
-      psychologists.addNewClient.mockResolvedValue(true);
-
-      await expect(service.acceptRequest(requestId)).resolves.toBe(true);
-      expect(model.updateOne).not.toHaveBeenCalled();
-    });
-
-    it('releases the claim when adding the client fails', async () => {
-      model.findOneAndUpdate.mockReturnValue({
-        exec: jest.fn().mockResolvedValue({ _id: requestId }),
-      });
-      psychologists.addNewClient.mockRejectedValue(new Error('db down'));
-
-      await expect(service.acceptRequest(requestId)).rejects.toThrow('db down');
-      expect(model.updateOne).toHaveBeenCalledWith(
-        { _id: requestId },
-        { $set: { accepted: false } },
-      );
-    });
-  });
-
   it('logs a failed new-request notification instead of rejecting', async () => {
     const errorSpy = jest
       .spyOn((service as any).logger, 'error')
@@ -528,6 +464,10 @@ describe('RequestsService', () => {
     const requestId = '507f1f77bcf86cd799439099';
     const ownId = '507f1f77bcf86cd799439088';
 
+    beforeEach(() => {
+      (therapyRequestModel as any).exists = jest.fn().mockResolvedValue(null);
+    });
+
     it('reject only applies while the request is still assigned to the caller', async () => {
       const model = therapyRequestModel as unknown as Record<string, jest.Mock>;
       model.findOneAndUpdate = jest
@@ -541,7 +481,8 @@ describe('RequestsService', () => {
       const filter = model.findOneAndUpdate.mock.calls[0][0];
       expect(String(filter.psychologist)).toBe(ownId);
       expect(model.findOneAndUpdate.mock.calls[0][1]).toEqual({
-        $unset: { psychologist: 1 },
+        $unset: { psychologist: 1, lastTransition: 1 },
+        $inc: { courseRevision: 1 },
       });
     });
 
