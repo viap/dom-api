@@ -16,6 +16,7 @@ export type Row = mongo.Document;
 export type Image = { key: string; hash: string; doc: Row };
 export type Snapshot = {
   catalog: Record<string, string>;
+  indexes: Record<string, mongo.Document[]>;
   hashes: Record<string, Record<string, string>>;
   rows: Record<string, Image[]>;
 };
@@ -51,6 +52,13 @@ const fields: Record<string, string[]> = {
 export class MigrationError extends Error {}
 export function requireFact(value: unknown, code: string): asserts value {
   if (!value) throw new MigrationError(code);
+}
+export async function requireTtlFence(db: mongo.Db, code: string) {
+  const ttl = await db
+    .admin()
+    .command({ getParameter: 1, ttlMonitorEnabled: 1 })
+    .catch(() => null);
+  requireFact(ttl?.ttlMonitorEnabled === false, code);
 }
 export function digest(key: string, value: string | Uint8Array) {
   return createHmac('sha256', key).update(value).digest('hex');
@@ -101,6 +109,7 @@ export async function snapshot(
 ): Promise<Snapshot> {
   const runtime = mode === true;
   const catalog: Snapshot['catalog'] = Object.create(null);
+  const indexCatalog: Snapshot['indexes'] = Object.create(null);
   const hashes: Snapshot['hashes'] = Object.create(null);
   const rows: Snapshot['rows'] = Object.create(null);
   for (const col of (
@@ -116,6 +125,7 @@ export async function snapshot(
     if (!runtime) {
       const indexes = await db.collection(col.name).listIndexes().toArray();
       indexes.sort((a, b) => a.name.localeCompare(b.name));
+      indexCatalog[col.name] = indexes;
       catalog[col.name] += ':' + digest(key, bytes({ indexes }));
     }
     hashes[col.name] = Object.create(null);
@@ -173,5 +183,5 @@ export async function snapshot(
     mode !== false || (rows.users.length && rows.psychologists.length),
     'EMPTY_OR_WRONG_DATABASE',
   );
-  return { catalog, hashes, rows };
+  return { catalog, indexes: indexCatalog, hashes, rows };
 }

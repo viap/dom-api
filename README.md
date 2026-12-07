@@ -12,7 +12,7 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 - **Security**: NoSQL injection prevention, CORS, input sanitization
 - **Testing**: Jest with unit, integration, and e2e tests
 
-Use a dedicated local standalone for the first development start. The sample configuration and watch command below use a synthetic database on loopback. Subsequent starts check its course identities. Production launches via PM2 or `npm run start:prod` require a signed receipt. Existing installations use the offline cutover. A new installation uses an independently identified empty database. [Operator commands and recovery](docs/prepare-client-entries.md)
+Use a dedicated local standalone for the first development start. The sample configuration and watch command below use a synthetic database on loopback. Subsequent starts check its course identities. Production launches via PM2 or `npm run start:prod` read the course schema version from MongoDB. An existing legacy database can run the API before the offline cutover. A new installation uses an independently identified empty database. [Operator commands](docs/prepare-client-entries.md)
 
 ## ✨ Core Features
 
@@ -227,20 +227,18 @@ The API implements comprehensive protection against NoSQL injection attacks:
   - `BOT_CLIENT_NAME`, `BOT_CLIENT_PASSWORD`
   - `WEB_CLIENT_NAME`, `WEB_CLIENT_PASSWORD`
   - `MONGO_URL`, `MONGO_DBNAME`, `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`
-  - `COURSE_EXPECT_DB`, `COURSE_EXPECT_HOST`, `COURSE_EXPECT_PROFILE_UUID`, `COURSE_MIGRATION_KEY`, `COURSE_READY_FILE`
   - `REMOTE_HOST`, `REMOTE_USER`, `SSH_PRIVATE_KEY`, `REMOTE_TARGET`, `REMOTE_UPLOADS_PATH`
-- Deploy uses deterministic server dependency install: `npm ci --omit=dev`.
-- Deploy performs PM2 zero-downtime cutover (`reload` when process exists, `start` otherwise).
+- Merge the production PR into `master` to run **Deployment** (`.github/workflows/deployment.yml`). It runs CI, builds and synchronizes the commit, starts the API via PM2 and checks readiness.
+- The new API supports the existing database before migration. Run the [one-time migration](docs/prepare-client-entries.md) manually from the installed release during maintenance, then restart the same API to select the completed schema.
 - Health check uses retries (up to 12 attempts with 5-second intervals) against `GET /auth/ping`.
 - Deploy validates `CORS_ORIGINS` and checks each configured origin with `OPTIONS` and `POST /auth/login/user`.
 - Deploy runs auth branch smoke checks and verifies structured reasons:
   - valid API client + bad user => `invalid_user_credentials`
   - invalid API client => `invalid_api_client`
-- Legacy automatic and manual binary rollback are disabled for this migration. On deployment failure, keep writers fenced and follow the separately authorized [recovery runbook](docs/prepare-client-entries.md#recovery-boundaries).
+- The rollback script refuses to restore a binary from a deployment-directory backup. If deployment fails after synchronization, keep writers fenced and follow the [recovery runbook](docs/course-migration-recovery.md#recovery-boundaries).
 - Deployment shell behavior is centralized in reusable scripts under `scripts/deploy/*`:
   - `scripts/deploy/lib.sh`
   - `scripts/deploy/post_sync_start.sh`
-  - `scripts/deploy/rollback.sh`
 - `CORS_ORIGINS` must be comma-separated exact origins only (`scheme://host:port`), for example:
   - `http://207.154.221.110:3006,https://dom.example.com`
   - Do not include paths (like `/ru/login`) or trailing slashes.

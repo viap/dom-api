@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mongo } from 'mongoose';
 import { classify, Edit } from './prepare-client-entries';
+import { schemaVersion } from './course-schema-version';
+import { isCourseIndex } from './course-index-readiness';
 import {
   bytes,
   codec,
@@ -17,15 +19,18 @@ const toolHash = createHash('sha256');
 for (const modulePath of [
   './course-migration',
   './course-migration-cli',
+  './course-migration-operator',
   './course-recovery',
   './prepare-client-entries',
   './course-migration-snapshot',
+  './course-index-readiness',
+  './course-schema-version',
 ]) {
   toolHash.update(readFileSync(require.resolve(modulePath)));
 }
 export const toolVersion = 'course-offline-v1:' + toolHash.digest('hex');
 export const receiptFormat = 1;
-export const schemaVersion = 1;
+export { schemaVersion };
 export interface Binding {
   deployment: string;
   database: string;
@@ -169,15 +174,15 @@ export async function preservation(
       'CASE_DRIFT',
     );
   }
-  return before;
+  return { before, data };
 }
 export async function apply(db: mongo.Db, key: string, m: Manifest) {
-  const before = await preservation(db, key, m, false);
+  const { before } = await preservation(db, key, m, false);
   const counters = { entryIds: 0, reverseLinks: 0 };
   let checkedProfiles = false;
   for (const edit of m.changes) {
     if (edit.collection === 'therapyrequests' && !checkedProfiles) {
-      const remaining = await preservation(db, key, m, false);
+      const { before: remaining } = await preservation(db, key, m, false);
       requireFact(
         ![...remaining].some((ref) => ref.startsWith('psychologists/')),
         'FORWARD_NOT_DURABLE',
@@ -252,7 +257,29 @@ export type Receipt = {
   target: DatabaseIdentity;
   catalog: Record<string, string>;
   historical: string[];
+  verifiedContent?: string;
 };
+
+// The four approved index definitions are verified separately after DDL.
+// Preserve all other indexes as well as the namespaces and typed documents.
+export function verifiedContent(data: Snapshot, key: string) {
+  const rows = Object.keys(data.catalog)
+    .sort()
+    .map((name) => [
+      name,
+      data.catalog[name].split(':').slice(0, 2),
+      digest(
+        key,
+        bytes({
+          indexes: data.indexes[name].filter(
+            (i) => !isCourseIndex(name, i.name),
+          ),
+        }),
+      ),
+      Object.entries(data.hashes[name]).sort(([a], [b]) => a.localeCompare(b)),
+    ]);
+  return digest(key, JSON.stringify(rows));
+}
 export function receipt(m: Manifest): Receipt {
   return {
     formatVersion: receiptFormat,

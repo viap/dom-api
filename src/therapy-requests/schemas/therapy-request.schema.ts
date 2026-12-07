@@ -4,6 +4,7 @@ import mongoose, { Document } from 'mongoose';
 import { Contact, contactSchema } from '@/common/schemas/contact.schema';
 import { UserDocument } from '@/users/schemas/user.schema';
 import { idCollation } from '@/psychologists/course-records';
+import { isLegacyCourseSchema } from '@/psychologists/course-runtime';
 import {
   TherapyRequestCategory,
   TherapyRequestClientGender,
@@ -82,11 +83,13 @@ schemaTherapyRequest.index({ createdAt: 1 });
 schemaTherapyRequest.index({ clientGender: 1, createdAt: 1 });
 schemaTherapyRequest.index({ requestCategory: 1, createdAt: 1 });
 
-schemaTherapyRequest.index(
-  { clientEntryId: 1 },
-  { sparse: true, collation: idCollation, name: 'course_reverse_ci' },
-);
-schemaTherapyRequest.index(
-  { 'acceptance.owner': 1, 'acceptance.userId': 1 },
-  { partialFilterExpression: { acceptancePending: true } },
-);
+if (!isLegacyCourseSchema()) {
+  schemaTherapyRequest.index(
+    { clientEntryId: 1 },
+    { sparse: true, collation: idCollation, name: 'course_reverse_ci' },
+  );
+  schemaTherapyRequest.index(
+    { 'acceptance.owner': 1, 'acceptance.userId': 1 },
+    { partialFilterExpression: { acceptancePending: true } },
+  );
+}

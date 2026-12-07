@@ -16,7 +16,6 @@ Baseline local values:
 
 ```env
 NODE_ENV=dev
-COURSE_LAUNCH_MODE=local-development
 PORT=3003
 WEBSOCKET_PORT=3004
 CORS_ORIGINS=http://localhost:3000-3999
@@ -72,7 +71,7 @@ npm run test:cov
 MONGO_TEST_URL='mongodb://127.0.0.1:27028/dom_recurring_event_race_test' npm run test:e2e
 ```
 
-Use an explicitly named disposable test database on loopback. Mongo-backed tests can drop it. The production entry point requires the prepared launch settings and signed receipt documented in [the migration runbook](../prepare-client-entries.md).
+Use an explicitly named disposable test database on loopback. Mongo-backed tests can drop it. The production entry point checks the compatible schema version in MongoDB. The [migration runbook](../prepare-client-entries.md) explains how the operator publishes that version.
 
 ## Common local pitfalls and quick checks
 

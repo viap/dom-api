@@ -138,6 +138,7 @@ test(
           r.trace.some((e) => e.event === 'handshake' && e.authorized === true),
         );
         const prior = signed(old, key);
+        delete prior.verifiedContent;
         assert.deepEqual(signed(r.output, key), {
           ...prior,
           target: { ...prior.target, deployment: peer.host },

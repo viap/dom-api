@@ -2,6 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import mongoose, { Document } from 'mongoose';
 import { UserDocument } from '@/users/schemas/user.schema';
 import { idCollation } from '@/psychologists/course-records';
+import { isLegacyCourseSchema } from '../course-runtime';
 import { Currencies } from '../enums/currencies.enum';
 import { Client, clientSchema } from './clients.schema';
 import { Education, educationSchema } from './education.schema';
@@ -60,11 +61,13 @@ export const psychologistSchema = SchemaFactory.createForClass(Psychologist);
 psychologistSchema.index({ user: 1 });
 psychologistSchema.index({ isInTheClub: 1 });
 
-psychologistSchema.index(
-  { 'clients.clientEntryId': 1 },
-  { sparse: true, collation: idCollation, name: 'course_entry_ci' },
-);
-psychologistSchema.index(
-  { 'clients.therapyRequest': 1 },
-  { sparse: true, collation: idCollation, name: 'course_forward_ci' },
-);
+if (!isLegacyCourseSchema()) {
+  psychologistSchema.index(
+    { 'clients.clientEntryId': 1 },
+    { sparse: true, collation: idCollation, name: 'course_entry_ci' },
+  );
+  psychologistSchema.index(
+    { 'clients.therapyRequest': 1 },
+    { sparse: true, collation: idCollation, name: 'course_forward_ci' },
+  );
+}

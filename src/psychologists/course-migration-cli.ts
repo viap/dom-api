@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   readFileSync,
   writeFileSync,
@@ -22,8 +22,13 @@ import {
   receiptFormat,
   schemaVersion,
   toolVersion,
-  runtimeInvariants,
+  verifiedContent,
 } from './course-migration';
+import { verifyCourseIndexes } from './course-index-readiness';
+import {
+  publishCourseVersion,
+  readCourseVersion,
+} from './course-schema-version';
 import {
   checkArchive,
   recover,
@@ -32,10 +37,18 @@ import {
 } from './course-recovery';
 import { classify } from './prepare-client-entries';
 import {
+  connectCourseOperator,
+  CourseOperator,
+  loadCourseOperator,
+  operatorBinding,
+  operatorKey,
+} from './course-migration-operator';
+import {
   digest,
   domain,
   MigrationError,
   requireFact,
+  requireTtlFence,
   snapshot,
 } from './course-migration-snapshot';
 
@@ -150,28 +163,17 @@ function rebindClient(
     serverSelectionTimeoutMS: 5000,
   });
 }
-async function boundClient(
-  startup: boolean,
-  approval?: ReturnType<typeof rebindApproval>,
-) {
-  const dbName = env(startup ? 'MONGO_DBNAME' : 'COURSE_PREPARE_DB');
+async function boundClient(approval?: ReturnType<typeof rebindApproval>) {
+  const dbName = env('COURSE_PREPARE_DB');
   requireFact(
     dbName === env('COURSE_EXPECT_DB') &&
       !['admin', 'local', 'config'].includes(dbName),
     'TARGET_DATABASE',
   );
-  const auth =
-    startup && process.env.MONGO_INITDB_ROOT_USERNAME
-      ? {
-          username: process.env.MONGO_INITDB_ROOT_USERNAME,
-          password: process.env.MONGO_INITDB_ROOT_PASSWORD,
-        }
-      : undefined;
-  const uri = env(startup ? 'MONGO_URL' : 'COURSE_PREPARE_MONGO_URL');
+  const uri = env('COURSE_PREPARE_MONGO_URL');
   const client = approval
     ? rebindClient(uri, approval)
     : new mongo.MongoClient(uri, {
-        auth,
         serverSelectionTimeoutMS: 5000,
         retryWrites: false,
       });
@@ -182,7 +184,7 @@ async function boundClient(
       host.system?.hostname === env('COURSE_EXPECT_HOST'),
       'TARGET_DEPLOYMENT',
     );
-    return { client, db: client.db(dbName) };
+    return { db: client.db(dbName), close: () => client.close() };
   } catch (e) {
     await client.close();
     if (approval && !(e instanceof MigrationError))
@@ -199,82 +201,14 @@ function expected(): Binding {
     backup: env('COURSE_BACKUP_REF'),
   };
 }
-async function localReadiness() {
-  const uri = env('MONGO_URL'),
-    dbName = env('MONGO_DBNAME');
+function boundReceipt(r: Receipt, target?: CourseOperator['target']) {
   requireFact(
-    process.env.NODE_ENV === 'dev' &&
-      /^dom_course_dev(?:_[a-f0-9]{24})?$/.test(dbName) &&
-      /^mongodb:\/\/127\.0\.0\.1:\d{1,5}\/?$/.test(uri) &&
-      !process.env.MONGO_INITDB_ROOT_USERNAME &&
-      !process.env.MONGO_INITDB_ROOT_PASSWORD,
-    'LOCAL_TARGET',
-  );
-  const client = new mongo.MongoClient(uri, {
-    directConnection: true,
-    serverSelectionTimeoutMS: 5000,
-  });
-  try {
-    await client.connect();
-    const hello = await client.db('admin').command({ hello: 1 });
-    requireFact(!hello.setName && hello.msg !== 'isdbgrid', 'LOCAL_TARGET');
-    const db = client.db(dbName);
-    if (
-      [
-        'COURSE_READY_FILE',
-        'COURSE_EXPECT_DB',
-        'COURSE_EXPECT_HOST',
-        'COURSE_EXPECT_PROFILE_UUID',
-        'COURSE_MIGRATION_KEY',
-      ].some((name) => !!process.env[name])
-    ) {
-      requireFact(
-        dbName === env('COURSE_EXPECT_DB') &&
-          (await client.db('admin').command({ hostInfo: 1 })).system
-            .hostname === env('COURSE_EXPECT_HOST'),
-        'LOCAL_TARGET',
-      );
-      const key = secret();
-      return await ready(db, key, boundReceipt(env('COURSE_READY_FILE'), key));
-    }
-    if (!(await db.listCollections({}, { nameOnly: true }).hasNext()))
-      return { ready: true, historical: 0 };
-    const key = randomBytes(32).toString('hex');
-    return runtimeInvariants(await snapshot(db, key, true), key, []);
-  } finally {
-    await client.close();
-  }
-}
-
-function boundReceipt(file: string, key: string) {
-  const r = unpack<Receipt>(file, key);
-  requireFact(
-    r.target?.deployment === env('COURSE_EXPECT_HOST') &&
-      r.target?.profileUuid === env('COURSE_EXPECT_PROFILE_UUID'),
+    r.target?.deployment === (target?.host ?? env('COURSE_EXPECT_HOST')) &&
+      r.target?.profileUuid ===
+        (target?.profileUuid ?? env('COURSE_EXPECT_PROFILE_UUID')),
     'TARGET_MISMATCH',
   );
   return r;
-}
-export async function startupReadiness() {
-  const mode = process.env.COURSE_LAUNCH_MODE;
-  if (
-    mode === 'local-development' &&
-    !process.argv.includes('--course-production')
-  )
-    return localReadiness();
-  requireFact(
-    mode === 'prepared' &&
-      ['prod', 'production'].includes(process.env.NODE_ENV),
-    'COURSE_LAUNCH_MODE',
-  );
-  const key = secret(),
-    r = boundReceipt(env('COURSE_READY_FILE'), key);
-  const { client, db } = await boundClient(true);
-  try {
-    return await ready(db, key, r);
-  } finally {
-    await client.close();
-  }
 }
 // The operator provisions one empty anchor under a writer fence and separately
 // authorizes its UUID. No existing application namespace may be adopted.
@@ -319,13 +253,107 @@ async function initializeFresh(db: mongo.Db, file: string, key: string) {
     target,
     catalog: data.catalog,
     historical: [],
+    verifiedContent: verifiedContent(await snapshot(db, key, 'recovery'), key),
   };
   await ready(db, key, proof);
   packed(file, proof, key);
   return { initialized: true, origin: proof.origin, schemaVersion };
 }
+
+async function withWriterLock<T>(
+  profileUuid: string,
+  write: () => Promise<T>,
+  dir = env('COURSE_WRITER_LOCK_DIR'),
+) {
+  requireFact(
+    isAbsolute(dir) &&
+      realpathSync(dir) === dir &&
+      (statSync(dir).mode & 0o077) === 0,
+    'LOCK_DIRECTORY',
+  );
+  requireFact(/^[a-f0-9]{32}$/.test(profileUuid), 'TARGET_MISMATCH');
+  const lock = join(dir, 'course-' + profileUuid + '.lock');
+  mkdirSync(lock, { mode: 0o700 });
+  try {
+    return await write();
+  } finally {
+    rmdirSync(lock);
+  }
+}
+
+async function finalize(
+  db: mongo.Db,
+  key: string,
+  file: string,
+  adopt: boolean,
+  operator?: CourseOperator,
+) {
+  const input = recoveryArtifact<Receipt>(
+    file,
+    key,
+    'COURSE_VERIFICATION_INTEGRITY',
+  );
+  const proof = boundReceipt(input.value, operator?.target);
+  const binding = operator && (await operatorBinding(operator));
+  const release = binding?.release ?? env('COURSE_MIGRATION_RELEASE');
+  if (binding) {
+    requireFact(
+      proof.target.backup === binding.backup &&
+        proof.target.release === release,
+      'COURSE_VERIFICATION_BINDING',
+    );
+  }
+  requireFact(
+    adopt === (proof.verifiedContent === undefined) &&
+      (adopt || !proof.target.release || proof.target.release === release),
+    'COURSE_VERIFICATION_BINDING',
+  );
+  return await withWriterLock(
+    proof.target.profileUuid,
+    async () => {
+      await ready(db, key, proof);
+      await verifyCourseIndexes(db);
+      const existing = await readCourseVersion(db);
+      if (existing) {
+        requireFact(
+          existing.version === schemaVersion &&
+            existing.release === release &&
+            existing.evidenceSha256 === input.sha256,
+          'COURSE_SCHEMA_CONFLICT',
+        );
+        return { schemaVersion, published: false };
+      }
+      if (!adopt) {
+        await requireTtlFence(db, 'COURSE_TTL_FENCE');
+        const data = await snapshot(db, key, 'recovery');
+        requireFact(
+          verifiedContent(data, key) === proof.verifiedContent,
+          'COURSE_VERIFIED_DATA_DRIFT',
+        );
+        await requireTtlFence(db, 'COURSE_TTL_FENCE');
+      }
+      const published = await publishCourseVersion(db, release, input.sha256);
+      return { schemaVersion, published };
+    },
+    operator?.directory,
+  );
+}
+
 export async function run(args: string[]) {
+  let operator: CourseOperator | undefined;
+  if (args[0] === '--operator') {
+    requireFact(args[1] && args[2], 'CLI_USAGE');
+    operator = loadCourseOperator(args[1]);
+    args = args.slice(2);
+  }
   const [mode = 'inventory', file, flag] = args;
+  requireFact(
+    !operator ||
+      ['inventory', 'plan', 'apply', 'verify', 'ready', 'finalize'].includes(
+        mode,
+      ),
+    'CLI_USAGE',
+  );
   requireFact(
     (mode === 'inventory' && args.length <= 1) ||
       (mode === 'rebind-host' &&
@@ -341,14 +369,22 @@ export async function run(args: string[]) {
         args.length === 3 &&
         flag === '--confirm-empty-frozen') ||
       ((mode === 'plan' || mode === 'ready') && args.length === 2) ||
+      ((mode === 'finalize' || mode === 'adopt-prepared') &&
+        args.length === 3 &&
+        flag === '--confirm-frozen') ||
       (mode === 'apply' && args.length === 3 && flag === '--confirm-frozen') ||
       (mode === 'verify' && args.length === 3),
     'CLI_USAGE',
   );
-  const key = secret();
   const approval = mode === 'rebind-host' ? rebindApproval() : undefined;
-  const { client, db } = await boundClient(false, approval);
+  const legacyKey = operator ? undefined : secret();
+  const { db, close } = operator
+    ? await connectCourseOperator(operator.target)
+    : await boundClient(approval);
   try {
+    const key =
+      legacyKey ||
+      operatorKey(operator.directory, mode === 'inventory' || mode === 'plan');
     if (
       mode === 'recovery-proof' ||
       mode === 'reattest' ||
@@ -394,7 +430,7 @@ export async function run(args: string[]) {
       const data = await snapshot(db, key);
       requireFact(
         data.catalog.psychologists.split(':')[0] ===
-          env('COURSE_EXPECT_PROFILE_UUID'),
+          (operator?.target.profileUuid ?? env('COURSE_EXPECT_PROFILE_UUID')),
         'TARGET_MISMATCH',
       );
       const { cases } = classify(data, key);
@@ -409,7 +445,12 @@ export async function run(args: string[]) {
       };
     }
     if (mode === 'plan') {
-      const m = await plan(db, key, expected());
+      if (operator) await requireTtlFence(db, 'COURSE_TTL_FENCE');
+      const m = await plan(
+        db,
+        key,
+        operator ? await operatorBinding(operator) : expected(),
+      );
       packed(file, m, key);
       return {
         mode,
@@ -419,36 +460,51 @@ export async function run(args: string[]) {
       };
     }
     if (mode === 'ready') {
-      return await ready(db, key, boundReceipt(file, key));
+      return await ready(
+        db,
+        key,
+        boundReceipt(unpack<Receipt>(file, key), operator?.target),
+      );
     }
-    const m = unpack<Manifest>(file, key);
+    if (mode === 'finalize' || mode === 'adopt-prepared')
+      return await finalize(db, key, file, mode === 'adopt-prepared', operator);
+    const { value: m, sha256 } = recoveryArtifact<Manifest>(
+      file,
+      key,
+      'MANIFEST_INTEGRITY',
+    );
+    const manifestSha256 = operator
+      ? operator.manifestSha256
+      : env('COURSE_MANIFEST_SHA256');
     requireFact(
-      createHash('sha256').update(readFileSync(file)).digest('hex') ===
-        env('COURSE_MANIFEST_SHA256') &&
-        JSON.stringify(m.target) === JSON.stringify(expected()),
+      sha256 === manifestSha256 &&
+        JSON.stringify(m.target) ===
+          JSON.stringify(
+            operator ? await operatorBinding(operator) : expected(),
+          ),
       'MANIFEST_BINDING',
     );
     if (mode === 'verify') {
-      await preservation(db, key, m, true);
-      packed(flag, receipt(m), key);
+      await requireTtlFence(db, 'COURSE_TTL_FENCE');
+      const { data } = await preservation(db, key, m, true);
+      await requireTtlFence(db, 'COURSE_TTL_FENCE');
+      packed(
+        flag,
+        { ...receipt(m), verifiedContent: verifiedContent(data, key) },
+        key,
+      );
       return { verified: true };
     }
-    const dir = env('COURSE_WRITER_LOCK_DIR');
-    requireFact(
-      isAbsolute(dir) &&
-        realpathSync(dir) === dir &&
-        (statSync(dir).mode & 0o077) === 0,
-      'LOCK_DIRECTORY',
+    return await withWriterLock(
+      m.target.profileUuid,
+      async () => {
+        if (operator) await requireTtlFence(db, 'COURSE_TTL_FENCE');
+        return apply(db, key, m);
+      },
+      operator?.directory,
     );
-    const lock = join(dir, 'course-' + m.target.profileUuid + '.lock');
-    mkdirSync(lock, { mode: 0o700 });
-    try {
-      return await apply(db, key, m);
-    } finally {
-      rmdirSync(lock);
-    }
   } finally {
-    await client.close();
+    await close();
   }
 }
 export function safeMessage(err: unknown) {

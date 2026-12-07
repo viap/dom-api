@@ -5,6 +5,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { TimezoneInterceptor } from './common/interceptors/timezone.interceptor';
 import { assertRequiredAuthEnv } from './common/utils/required-auth-env';
 import { MongooseModule } from '@nestjs/mongoose';
+import { mongoRuntimeOptions } from './mongo-runtime-options';
 import { ApiClientsModule } from './api-clients/api-clients.module';
 import { ApplicationsModule } from './applications/applications.module';
 import { AppController } from './app.controller';
@@ -45,13 +46,7 @@ import { ApplicationMessagingPolicyModule } from './common/application-messaging
         limit: 300,
       },
     ]),
-    MongooseModule.forRoot(process.env.MONGO_URL, {
-      dbName: process.env.MONGO_DBNAME,
-      user: process.env.MONGO_INITDB_ROOT_USERNAME,
-      pass: process.env.MONGO_INITDB_ROOT_PASSWORD,
-      // Fail fast instead of holding requests for 30s when Mongo is down.
-      serverSelectionTimeoutMS: 5000,
-    }),
+    MongooseModule.forRoot(process.env.MONGO_URL, mongoRuntimeOptions()),
     UsersModule,
     AuthModule,
     ApiClientsModule,
