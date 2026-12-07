@@ -3,17 +3,20 @@ import { join } from 'path';
 import { static as serveStatic } from 'express';
 import { parseCorsOrigins } from '@/common/utils/web-origin';
 import { existsSync } from 'node:fs';
-import {
-  startupReadiness,
-  safeMessage,
-} from './psychologists/course-migration-cli';
+import { startupReadiness } from './psychologists/course-schema-version';
+import { useLegacyCourseSchema } from './psychologists/course-runtime';
+import { MigrationError } from './psychologists/course-migration-snapshot';
 
 async function bootstrap() {
   if (existsSync('config/.env')) process.loadEnvFile('config/.env');
   try {
-    await startupReadiness();
+    useLegacyCourseSchema((await startupReadiness(true)) === 'legacy');
   } catch (error) {
-    console.error(safeMessage(error));
+    console.error(
+      error instanceof MigrationError
+        ? error.message
+        : 'COURSE_SCHEMA_UNAVAILABLE',
+    );
     process.exitCode = 1;
     return;
   }

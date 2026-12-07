@@ -9,6 +9,8 @@ const {
   writeFileSync,
   readFileSync,
   appendFileSync,
+  mkdirSync,
+  statSync,
   rmSync,
 } = require('node:fs');
 const { createHash, createHmac, randomBytes } = require('node:crypto');
@@ -17,6 +19,7 @@ const path = require('node:path');
 const net = require('node:net');
 const { mongo } = require('mongoose');
 const { JwtService } = require('@nestjs/jwt');
+const { createCourseIndexes } = require('./fixtures/course-indexes');
 const root = path.resolve(__dirname, '..');
 const id = () => new mongo.ObjectId();
 async function port() {
@@ -42,11 +45,20 @@ test(
     );
     const uri = 'mongodb://' + url.host;
     const client = await mongo.MongoClient.connect(uri);
+    const server = client.db('admin');
+    const { ttlMonitorEnabled: previousTtl } = await server.command({
+      getParameter: 1,
+      ttlMonitorEnabled: 1,
+    });
+    const setTtl = (enabled) =>
+      server.command({ setParameter: 1, ttlMonitorEnabled: enabled });
     const suffix = id().toHexString();
     const db = client.db('course_startup_' + suffix),
       fresh = client.db('dom_course_dev_' + id().toHexString()),
       local = client.db('dom_course_dev_' + suffix),
-      wrong = client.db('course_wrong_' + suffix);
+      wrong = client.db('course_wrong_' + suffix),
+      incomplete = client.db('course_incomplete_' + suffix),
+      operatorDb = client.db('course_operator_' + suffix);
     const dir = mkdtempSync(path.join(tmpdir(), 'dom-course-startup-'));
     try {
       const candidate = path.join(dir, 'dist'),
@@ -66,7 +78,11 @@ test(
         ownerUser = id(),
         owner = id(),
         spare = id(),
-        assigned = id();
+        assigned = id(),
+        therapist = id(),
+        profile = id(),
+        patient = id(),
+        pending = id();
       for (const n of [
         'psychologists',
         'users',
@@ -96,11 +112,9 @@ test(
       let env = {
         PATH: process.env.PATH,
         NODE_ENV: 'prod',
-        COURSE_LAUNCH_MODE: 'prepared',
         MONGO_URL: uri,
         MONGO_DBNAME: db.databaseName,
         COURSE_MIGRATION_KEY: randomBytes(32).toString('hex'),
-        COURSE_READY_FILE: receiptFile,
         COURSE_EXPECT_HOST: host,
         COURSE_EXPECT_DB: db.databaseName,
         COURSE_EXPECT_PROFILE_UUID: await uuid(db),
@@ -138,6 +152,23 @@ test(
         return JSON.parse(r.stdout);
       }
       const prod = ['--course-production'];
+      const development = ['--course-local-development'];
+      const runtimeEnv = (overrides) => ({
+        ...Object.fromEntries(
+          Object.entries(env).filter(([name]) => !name.startsWith('COURSE_')),
+        ),
+        ...overrides,
+      });
+      const registry = db.collection('schemaMigrations');
+      const marker = { _id: 'therapy-course-identity' };
+      const deployProbe = (config = runtimeEnv()) =>
+        run(
+          [
+            path.join(candidate, 'psychologists/course-schema-version.js'),
+            ...prod,
+          ],
+          config,
+        );
       function denied(config, pattern, args = prod) {
         const r = run([main, ...args], config);
         assert.equal(r.status, 1, r.stderr);
@@ -184,22 +215,453 @@ test(
         }
       }
       await t.test(
-        'A verifies cutover, serves three admin deletes and restarts',
+        'operator file uses the API connection and refuses a different target or backup',
+        async () => {
+          const app = path.join(dir, 'operator-installation');
+          const ops = path.join(dir, 'operator-data');
+          mkdirSync(path.join(app, 'config'), { recursive: true });
+          mkdirSync(ops, { mode: 0o700 });
+          const root = id(),
+            user = id(),
+            psychologist = id();
+          for (const name of [
+            'users',
+            'psychologists',
+            'therapyrequests',
+            'therapysessions',
+          ])
+            await operatorDb.createCollection(name);
+          await operatorDb.collection('users').insertMany([
+            { _id: root, roles: ['psychologist'] },
+            { _id: user, roles: ['user'] },
+          ]);
+          await operatorDb.collection('psychologists').insertOne({
+            _id: psychologist,
+            user: root,
+            clients: [{ user, descr: '' }],
+          });
+          writeFileSync(
+            path.join(app, 'config/.env'),
+            `MONGO_URL=${uri}\nMONGO_DBNAME=${operatorDb.databaseName}\n`,
+          );
+          const archive = path.join(ops, 'database.archive');
+          const archiveContents = Buffer.from('synthetic test archive bytes');
+          const operation = {
+            target: {
+              host,
+              database: operatorDb.databaseName,
+              profileUuid: await uuid(operatorDb),
+            },
+            release: 'a'.repeat(40),
+            backup: {
+              file: 'database.archive',
+              sha256: createHash('sha256')
+                .update(archiveContents)
+                .digest('hex'),
+            },
+          };
+          const settings = path.join(ops, 'operation.json');
+          const newManifest = path.join(ops, 'manifest');
+          const newReceipt = path.join(ops, 'receipt');
+          const writeSettings = (overrides = {}) =>
+            writeFileSync(
+              settings,
+              JSON.stringify({ ...operation, ...overrides }),
+              { mode: 0o600 },
+            );
+          const migrate = (...args) =>
+            spawnSync(
+              process.execPath,
+              [
+                path.join(candidate, 'psychologists/course-migration-cli.js'),
+                '--operator',
+                settings,
+                ...args,
+              ],
+              {
+                cwd: app,
+                env: { PATH: process.env.PATH },
+                encoding: 'utf8',
+                timeout: 10000,
+              },
+            );
+          const refused = (result, reason) => {
+            assert.equal(result.status, 1, result.stderr);
+            assert.match(result.stderr, reason);
+          };
+          writeSettings({
+            target: { ...operation.target, database: 'another_db' },
+          });
+          refused(migrate('inventory'), /TARGET_DATABASE/);
+          writeSettings({
+            target: { ...operation.target, host: 'another_server' },
+          });
+          refused(migrate('inventory'), /TARGET_DEPLOYMENT/);
+          writeSettings({
+            target: { ...operation.target, profileUuid: '0'.repeat(32) },
+          });
+          refused(migrate('inventory'), /TARGET_MISMATCH/);
+          writeSettings();
+          const inventory = migrate('inventory');
+          assert.equal(inventory.status, 1, inventory.stderr);
+          assert.ok(JSON.parse(inventory.stdout).blocking.ENTRY_ID_MISSING);
+          assert.equal(
+            statSync(path.join(ops, 'migration.key')).mode & 0o777,
+            0o600,
+          );
+          await setTtl(false);
+          refused(migrate('plan', newManifest), /OPERATOR_BACKUP/);
+          writeFileSync(archive, archiveContents);
+          const summary = ok(migrate('plan', newManifest));
+          assert.equal(summary.documents, 1);
+          refused(
+            migrate('apply', newManifest, '--confirm-frozen'),
+            /MANIFEST_BINDING/,
+          );
+          writeSettings({ manifestSha256: summary.sha256 });
+          appendFileSync(archive, 'tampered');
+          refused(
+            migrate('apply', newManifest, '--confirm-frozen'),
+            /RECOVERY_ARCHIVE_MISMATCH/,
+          );
+          assert.equal(
+            (
+              await operatorDb
+                .collection('psychologists')
+                .findOne({ _id: psychologist })
+            ).clients[0].clientEntryId,
+            undefined,
+          );
+          writeFileSync(archive, archiveContents);
+          assert.equal(
+            ok(migrate('apply', newManifest, '--confirm-frozen')).entryIds,
+            1,
+          );
+          assert.equal(
+            ok(migrate('verify', newManifest, newReceipt)).verified,
+            true,
+          );
+          assert.equal(
+            ok(migrate('apply', newManifest, '--confirm-frozen')).entryIds,
+            0,
+          );
+          await createCourseIndexes(operatorDb);
+          assert.deepEqual(
+            ok(migrate('finalize', newReceipt, '--confirm-frozen')),
+            { schemaVersion: 1, published: true },
+          );
+          assert.deepEqual(
+            ok(migrate('finalize', newReceipt, '--confirm-frozen')),
+            { schemaVersion: 1, published: false },
+          );
+        },
+      );
+      await t.test(
+        'ordinary deployment serves existing clients, requests and sessions before manual cutover',
+        async () => {
+          const people = db.collection('users');
+          const profiles = db.collection('psychologists');
+          const requests = db.collection('therapyrequests');
+          await people.insertMany([
+            {
+              _id: therapist,
+              name: 'Legacy therapist',
+              roles: ['psychologist'],
+            },
+            { _id: patient, name: 'Legacy patient', roles: ['user'] },
+          ]);
+          await profiles.insertOne({
+            _id: profile,
+            user: therapist,
+            clients: [],
+          });
+          await requests.insertOne({
+            _id: pending,
+            user: patient,
+            psychologist: profile,
+            accepted: false,
+            name: 'Legacy request',
+            contacts: [],
+          });
+          const jwt = new JwtService({ secret: env.JWT_SECRET });
+          await boot(runtimeEnv(), prod, async (base) => {
+            const token = jwt.sign({ userId: String(therapist) });
+            const call = async (method, route, code, body, access = token) => {
+              const response = await fetch(base + route, {
+                method,
+                headers: {
+                  Authorization: 'Bearer ' + access,
+                  'Content-Type': 'application/json',
+                },
+                body: body && JSON.stringify(body),
+              });
+              const result = await response.json();
+              assert.equal(
+                response.status,
+                code,
+                route + ' ' + JSON.stringify(result),
+              );
+              return result;
+            };
+            assert.equal(
+              (await call('GET', '/therapy-requests/psychologist/me', 200))[0]
+                ._id,
+              String(pending),
+            );
+            assert.equal(
+              await call(
+                'POST',
+                '/therapy-requests/' + pending + '/accept',
+                201,
+                {},
+              ),
+              true,
+            );
+            const cards = await call('GET', '/psychologists/me/clients', 200);
+            assert.equal(cards[0].user._id, String(patient));
+            assert.equal(cards[0].therapyRequest._id, String(pending));
+            assert.equal(cards[0].clientEntryId, undefined);
+            const requestRoute = '/therapy-requests/' + pending;
+            const adminToken = jwt.sign({ userId: String(admin) });
+            const linked = [
+              ['PUT', requestRoute, { psychologist: String(assigned) }, token],
+              ['DELETE', requestRoute, undefined, adminToken],
+              ['DELETE', '/users/' + patient, undefined, adminToken],
+              ['DELETE', '/psychologists/' + profile, undefined, adminToken],
+              [
+                'DELETE',
+                '/psychologists/me/delete-client/' + patient,
+                undefined,
+                token,
+              ],
+            ];
+            for (const [method, route, body, access] of linked) {
+              const rejected = await call(method, route, 409, body, access);
+              assert.equal(rejected.code, 'COURSE_PROTECTED');
+            }
+            const racingClient = id();
+            await people.insertOne({ _id: racingClient, roles: ['user'] });
+            const headers = { Authorization: 'Bearer ' + adminToken };
+            const [added, deleted] = await Promise.all([
+              fetch(
+                base +
+                  '/psychologists/' +
+                  profile +
+                  '/add-client/' +
+                  racingClient,
+                {
+                  method: 'POST',
+                  headers,
+                },
+              ),
+              fetch(base + '/users/' + racingClient, {
+                method: 'DELETE',
+                headers,
+              }),
+            ]);
+            assert.equal(added.status, 201);
+            const retained = await added.json();
+            assert.equal(deleted.status, retained ? 409 : 200);
+            await deleted.text();
+            assert.equal(
+              !!(await people.findOne({ _id: racingClient })),
+              retained,
+            );
+            if (retained)
+              assert.equal(
+                await call(
+                  'DELETE',
+                  '/psychologists/me/delete-client/' + racingClient,
+                  200,
+                ),
+                true,
+              );
+            const disposable = id();
+            await requests.insertOne({
+              _id: disposable,
+              user: submitter,
+              psychologist: profile,
+              accepted: false,
+            });
+            const disposableRoute = '/therapy-requests/' + disposable;
+            assert.equal(
+              (
+                await call('PUT', disposableRoute, 200, {
+                  psychologist: String(assigned),
+                })
+              ).psychologist._id,
+              String(assigned),
+            );
+            assert.equal(
+              await call('DELETE', disposableRoute, 200, undefined, adminToken),
+              true,
+            );
+            await call('PUT', '/psychologists/me/edit-client/' + patient, 200, {
+              descr: 'Legacy edit',
+            });
+            const session = await call('POST', '/therapy-sessions/me', 201, {
+              psychologist: 'me',
+              client: String(patient),
+              duration: 50,
+              price: { currency: 'gel', value: 100 },
+            });
+            assert.equal(session.therapyRequest, String(pending));
+            assert.equal(session.clientEntryId, undefined);
+            await call('PUT', '/therapy-sessions/' + session._id, 200, {
+              therapyRequest: String(pending),
+              descr: 'Legacy session edit',
+            });
+            const blocked = await call(
+              'POST',
+              '/therapy-requests/' + pending + '/archive',
+              409,
+              {
+                expectedVersion: '0'.repeat(64),
+              },
+            );
+            assert.equal(blocked.code, 'COURSE_MIGRATION_REQUIRED');
+          });
+          assert.equal(await registry.findOne(marker), null);
+          assert.equal(
+            String((await requests.findOne({ _id: pending })).psychologist),
+            String(profile),
+          );
+          assert.equal(
+            (await profiles.findOne({ _id: profile })).clients[0].descr,
+            'Legacy edit',
+          );
+          assert.ok(
+            !(await profiles.indexes()).some((index) =>
+              index.name.startsWith('course_'),
+            ),
+          );
+        },
+      );
+      await t.test(
+        'A verifies cutover, publishes the version, serves three admin deletes and restarts',
         async () => {
           ok(cli('plan', manifest));
           env.COURSE_MANIFEST_SHA256 = createHash('sha256')
             .update(readFileSync(manifest))
             .digest('hex');
           ok(cli('apply', manifest, '--confirm-frozen'));
+          denied(runtimeEnv(), /COURSE_SCHEMA_INCOMPLETE/);
+          assert.match(deployProbe().stderr, /^COURSE_SCHEMA_MISSING$/m);
+          await setTtl(true);
+          assert.match(
+            cli('verify', manifest, receiptFile).stderr,
+            /^COURSE_TTL_FENCE$/m,
+          );
+          await setTtl(false);
           ok(cli('verify', manifest, receiptFile));
           assert.deepEqual(ok(cli('apply', manifest, '--confirm-frozen')), {
             entryIds: 0,
             reverseLinks: 0,
           });
+          assert.match(
+            cli('finalize', receiptFile, '--confirm-frozen').stderr,
+            /COURSE_INDEX_INVALID/,
+          );
+          assert.equal(await registry.findOne(marker), null);
+          await createCourseIndexes(db);
+          await setTtl(true);
+          assert.match(
+            cli('finalize', receiptFile, '--confirm-frozen').stderr,
+            /^COURSE_TTL_FENCE$/m,
+          );
+          assert.equal(await registry.findOne(marker), null);
+          await setTtl(false);
+          const userBefore = await db
+            .collection('users')
+            .findOne({ _id: admin });
+          await db
+            .collection('users')
+            .updateOne({ _id: admin }, { $set: { afterVerify: true } });
+          assert.match(
+            cli('finalize', receiptFile, '--confirm-frozen').stderr,
+            /COURSE_VERIFIED_DATA_DRIFT/,
+          );
+          assert.equal(await registry.findOne(marker), null);
+          await db.collection('users').replaceOne({ _id: admin }, userBefore);
+
+          const changedEnv = {
+            ...env,
+            COURSE_EXPECT_PROFILE_UUID: id().toHexString().padStart(32, '0'),
+          };
+          assert.match(
+            run(
+              [
+                path.join(candidate, 'psychologists/course-migration-cli.js'),
+                'finalize',
+                receiptFile,
+                '--confirm-frozen',
+              ],
+              changedEnv,
+            ).stderr,
+            /TARGET_MISMATCH/,
+          );
+          const lostAcknowledgement = path.join(dir, 'lost-ack.cjs');
+          writeFileSync(
+            lostAcknowledgement,
+            `
+            const { mongo } = require('mongoose');
+            const insert = mongo.Collection.prototype.insertOne;
+            mongo.Collection.prototype.insertOne = async function (...args) {
+              const result = await insert.apply(this, args);
+              if (this.collectionName === 'schemaMigrations') throw new Error('lost acknowledgement');
+              return result;
+            };
+          `,
+          );
+          assert.deepEqual(
+            ok(
+              run([
+                '-r',
+                lostAcknowledgement,
+                path.join(candidate, 'psychologists/course-migration-cli.js'),
+                'finalize',
+                receiptFile,
+                '--confirm-frozen',
+              ]),
+            ),
+            { schemaVersion: 1, published: false },
+          );
+          const completed = await registry.findOne(marker);
+          assert.equal(completed.version, 1);
+          assert.equal(deployProbe().status, 0);
+          await setTtl(true);
+          assert.deepEqual(
+            ok(cli('finalize', receiptFile, '--confirm-frozen')),
+            {
+              schemaVersion: 1,
+              published: false,
+            },
+          );
+          await setTtl(false);
+          assert.deepEqual(await registry.findOne(marker), completed);
+          await registry.updateOne(marker, { $set: { version: 2 } });
+          assert.match(deployProbe().stderr, /^COURSE_SCHEMA_UNSUPPORTED$/m);
+          assert.match(
+            cli('finalize', receiptFile, '--confirm-frozen').stderr,
+            /COURSE_SCHEMA_CONFLICT/,
+          );
+          assert.equal((await registry.findOne(marker)).version, 2);
+          await registry.replaceOne(marker, completed);
           const token = new JwtService({ secret: env.JWT_SECRET }).sign({
             userId: admin.toString(),
           });
-          await boot(env, prod, async (base) => {
+          await boot(runtimeEnv(), prod, async (base) => {
+            const therapistToken = new JwtService({
+              secret: env.JWT_SECRET,
+            }).sign({ userId: String(therapist) });
+            const response = await fetch(base + '/psychologists/me/clients', {
+              headers: { Authorization: 'Bearer ' + therapistToken },
+            });
+            assert.equal(response.status, 200);
+            const [card] = await response.json();
+            assert.match(card.clientEntryId, /^[a-f0-9]{24}$/);
+            assert.equal(card.therapyRequest.clientEntryId, card.clientEntryId);
+            assert.deepEqual(card.allowedActions, ['archive']);
             for (const route of [
               '/users/' + submitter,
               '/users/' + ownerUser,
@@ -222,11 +684,11 @@ test(
             null,
           );
           assert.equal(ok(cli('ready', receiptFile)).ready, true);
-          await boot(env);
+          await boot(runtimeEnv());
         },
       );
       await t.test(
-        'B changes the compiled tool, rejects the old manifest and serves the same signed receipt',
+        'B changes the compiled tool, rejects the old manifest and uses the same database version',
         async () => {
           const tool = path.join(
             candidate,
@@ -249,93 +711,102 @@ test(
             assert.equal(result.status, 1);
             assert.match(result.stderr, /CATALOG_DRIFT|TOOL_VERSION/);
           }
-          await boot(env);
+          await boot(runtimeEnv());
         },
       );
       await t.test(
-        'production denies missing config or receipt, wrong target, forged proof and unsupported schema',
+        'production denies missing, invalid, unsupported or unreadable version before opening listeners',
         async () => {
+          denied(runtimeEnv({ NODE_ENV: 'dev' }), /COURSE_LAUNCH_MODE/);
+          denied(runtimeEnv(), /COURSE_LAUNCH_MODE/, development);
+          denied(runtimeEnv({ NODE_ENV: 'dev' }), /COURSE_LAUNCH_MODE/, [
+            ...prod,
+            ...development,
+          ]);
           denied(
-            { ...env, COURSE_MIGRATION_KEY: '' },
-            /CONFIG_COURSE_MIGRATION_KEY/,
+            runtimeEnv({ MONGO_DBNAME: wrong.databaseName }),
+            /COURSE_SCHEMA_MISSING/,
           );
           denied(
-            { ...env, COURSE_READY_FILE: path.join(dir, 'absent') },
-            /COURSE_PREPARATION_FAILED/,
+            runtimeEnv({ MONGO_URL: 'mongodb://127.0.0.1:' + (await port()) }),
+            /COURSE_SCHEMA_UNAVAILABLE/,
           );
-          denied({ ...env, COURSE_LAUNCH_MODE: '' }, /COURSE_LAUNCH_MODE/);
-          denied(
-            {
-              ...env,
-              NODE_ENV: 'dev',
-              COURSE_LAUNCH_MODE: 'local-development',
-            },
-            /COURSE_LAUNCH_MODE/,
-          );
-          denied({ ...env, COURSE_EXPECT_HOST: 'wrong' }, /TARGET_/);
-          denied(
-            { ...env, MONGO_DBNAME: wrong.databaseName },
-            /TARGET_DATABASE/,
-          );
-          const envelope = JSON.parse(readFileSync(receiptFile)),
-            orig = JSON.parse(envelope.data);
-          const bad = path.join(dir, 'invalid');
-          const check = (value, error) => {
-            writeFileSync(bad, JSON.stringify(value));
-            denied({ ...env, COURSE_READY_FILE: bad }, error);
-          };
-          check({ ...envelope, mac: '0'.repeat(64) }, /INTEGRITY/);
-          check({ data: envelope.data }, /INTEGRITY/);
-          for (const delta of [
-            { schemaVersion: 0 },
-            { schemaVersion: 2 },
-            { formatVersion: 2 },
-            { target: { ...orig.target, database: wrong.databaseName } },
-            { target: { ...orig.target, profileUuid: 'wrong' } },
-            { catalog: { ...orig.catalog, users: 'wrong' } },
+          const completed = await registry.findOne(marker);
+          for (const [delta, error] of [
+            [{ version: 0 }, /COURSE_SCHEMA_UNSUPPORTED/],
+            [{ version: 2 }, /COURSE_SCHEMA_UNSUPPORTED/],
+            [{ version: '1' }, /COURSE_SCHEMA_INVALID/],
+            [{ completedAt: null }, /COURSE_SCHEMA_INVALID/],
+            [{ evidenceSha256: '' }, /COURSE_SCHEMA_INVALID/],
           ]) {
-            const data = JSON.stringify({ ...orig, ...delta });
-            check({ ...envelope, data }, /INTEGRITY/);
-            check(
-              {
-                data,
-                mac: createHmac('sha256', env.COURSE_MIGRATION_KEY)
-                  .update(data)
-                  .digest('hex'),
-              },
-              /READINESS_VERSION|TARGET_MISMATCH/,
-            );
+            const invalid = { ...completed, ...delta };
+            await registry.replaceOne(marker, invalid);
+            denied(runtimeEnv(), error);
+            assert.deepEqual(await registry.findOne(marker), invalid);
           }
-          await db
-            .collection('psychologists')
-            .updateOne({ _id: owner }, { $push: { clients: { user: admin } } });
-          denied(env, /ENTRY_ID_MISSING/);
+          await registry.replaceOne(marker, completed);
+        },
+      );
+      await t.test(
+        'production refuses archived request state without a schema version or course IDs',
+        async () => {
+          for (const name of [
+            'psychologists',
+            'users',
+            'therapysessions',
+            'therapyrequests',
+          ])
+            await incomplete.createCollection(name);
+          const user = id();
+          const psychologist = id();
+          const request = id();
+          await incomplete.collection('users').insertOne({ _id: user });
+          await incomplete.collection('psychologists').insertOne({
+            _id: psychologist,
+            user,
+            clients: [],
+          });
+          const archived = {
+            _id: request,
+            psychologist,
+            accepted: false,
+            status: 'archived',
+            courseRevision: 1,
+            lastTransition: { action: 'archive' },
+            history: [{ action: 'archive' }],
+          };
+          const requests = incomplete.collection('therapyrequests');
+          await requests.insertOne(archived);
+          denied(
+            runtimeEnv({ MONGO_DBNAME: incomplete.databaseName }),
+            /COURSE_SCHEMA_INCOMPLETE/,
+          );
+          assert.deepEqual(await requests.findOne({ _id: request }), archived);
         },
       );
       await t.test(
         'development starts on a new isolated standalone and checks its populated schema on restart',
         async () => {
-          const dev = {
-            ...env,
+          const dev = runtimeEnv({
             NODE_ENV: 'dev',
-            COURSE_LAUNCH_MODE: 'local-development',
             MONGO_DBNAME: local.databaseName,
-          };
-          for (const k of Object.keys(dev))
-            if (k.startsWith('COURSE_') && k !== 'COURSE_LAUNCH_MODE')
-              delete dev[k];
-          denied({ ...dev, MONGO_DBNAME: 'domData' }, /LOCAL_TARGET/, []);
+          });
+          denied(
+            { ...dev, MONGO_DBNAME: 'domData' },
+            /LOCAL_TARGET/,
+            development,
+          );
           denied(
             { ...dev, MONGO_URL: 'mongodb://production.invalid:27017' },
             /LOCAL_TARGET/,
-            [],
+            development,
           );
-          await boot(dev, []);
+          await boot(dev, development);
           await boot(dev, []);
           await local
             .collection('psychologists')
             .insertOne({ user: admin, clients: [{ user: admin }] });
-          denied(dev, /ENTRY_ID_MISSING/, []);
+          denied(dev, /ENTRY_ID_MISSING/, development);
         },
       );
       await t.test(
@@ -350,7 +821,6 @@ test(
             COURSE_EXPECT_DB: fresh.databaseName,
             COURSE_PREPARE_DB: fresh.databaseName,
             MONGO_DBNAME: fresh.databaseName,
-            COURSE_READY_FILE: pathFresh,
           };
           const init = () =>
             cli('init-fresh', pathFresh, '--confirm-empty-frozen');
@@ -373,31 +843,63 @@ test(
           await wrong.createCollection('unrelated');
           assert.match(init().stderr, /FRESH_TARGET/);
           env = targetEnv;
-          denied(env, /COURSE_PREPARATION_FAILED/);
+          denied(runtimeEnv(), /COURSE_SCHEMA_MISSING/);
           assert.equal(ok(init()).origin, 'fresh-install');
           const proof = JSON.parse(JSON.parse(readFileSync(pathFresh)).data);
           assert.equal(proof.origin, 'fresh-install');
           assert.ok(!('backup' in proof.target));
-          await boot(env);
-          await boot(
-            {
-              ...env,
-              NODE_ENV: 'dev',
-              COURSE_LAUNCH_MODE: 'local-development',
-            },
-            [],
+          denied(runtimeEnv(), /COURSE_SCHEMA_MISSING/);
+          await createCourseIndexes(fresh);
+          assert.deepEqual(ok(cli('finalize', pathFresh, '--confirm-frozen')), {
+            schemaVersion: 1,
+            published: true,
+          });
+          await boot(runtimeEnv());
+          await boot(runtimeEnv({ NODE_ENV: 'dev' }), development);
+
+          // Simulate a previously issued, authenticated proof without the new
+          // completion fingerprint. Adoption still verifies the live target.
+          const legacy = path.join(dir, 'legacy-receipt');
+          delete proof.verifiedContent;
+          const data = JSON.stringify(proof);
+          writeFileSync(
+            legacy,
+            JSON.stringify({
+              data,
+              mac: createHmac('sha256', env.COURSE_MIGRATION_KEY)
+                .update(data)
+                .digest('hex'),
+            }),
           );
+          await fresh.collection('schemaMigrations').deleteOne(marker);
+          assert.match(
+            cli('finalize', legacy, '--confirm-frozen').stderr,
+            /COURSE_VERIFICATION_BINDING/,
+          );
+          assert.deepEqual(
+            ok(cli('adopt-prepared', legacy, '--confirm-frozen')),
+            {
+              schemaVersion: 1,
+              published: true,
+            },
+          );
+          await boot(runtimeEnv());
           await fresh.collection('users').drop();
           await fresh.createCollection('users');
-          denied(env, /TARGET_MISMATCH/);
+          assert.match(cli('ready', pathFresh).stderr, /TARGET_MISMATCH/);
         },
       );
     } finally {
       try {
-        for (const d of [db, fresh, local, wrong]) await d.dropDatabase();
+        for (const d of [db, fresh, local, wrong, incomplete, operatorDb])
+          await d.dropDatabase();
       } finally {
-        await client.close();
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          await setTtl(previousTtl);
+        } finally {
+          await client.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   },

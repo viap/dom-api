@@ -20,6 +20,7 @@ import {
   digest,
   domain,
   requireFact,
+  requireTtlFence,
   snapshot,
   Snapshot,
 } from './course-migration-snapshot';
@@ -145,8 +146,7 @@ async function checkRebindFence(db: mongo.Db, target: Identity) {
   const admin = db.admin();
   const host = await admin.command({ hostInfo: 1 });
   requireFact(host.system?.hostname === target.deployment, 'TARGET_DEPLOYMENT');
-  const ttl = await admin.command({ getParameter: 1, ttlMonitorEnabled: 1 });
-  requireFact(ttl.ttlMonitorEnabled === false, 'REBIND_TTL_FENCE');
+  await requireTtlFence(db, 'REBIND_TTL_FENCE');
 }
 export async function recover(
   db: mongo.Db,
@@ -258,20 +258,19 @@ export async function recover(
     publishRecovery(output, proof, key);
   } else if (operation.mode === 'rebind-host') {
     await checkRebindFence(db, target);
-    publishRecovery(
-      output,
-      {
-        ...source,
-        target: { ...source.target, deployment: target.deployment },
-      },
-      key,
-    );
+    const next: Receipt = {
+      ...source,
+      target: { ...source.target, deployment: target.deployment },
+    };
+    delete next.verifiedContent;
+    publishRecovery(output, next, key);
   } else {
     const next: Receipt = {
       ...source,
       target: { ...source.target, ...target },
       catalog: last.catalog,
     };
+    delete next.verifiedContent;
     publishRecovery(output, next, key);
   }
   return { mode: operation.mode, ...last.result };

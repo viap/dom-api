@@ -9,6 +9,9 @@ const {
   schemaTherapyRequest,
 } = require('../dist/therapy-requests/schemas/therapy-request.schema');
 const { idCollation } = require('../dist/psychologists/course-records');
+const {
+  verifyCourseIndexes,
+} = require('../dist/psychologists/course-index-readiness');
 
 test(
   'packaged course indexes coexist with simple indexes and serve unhinted mixed BSON queries',
@@ -149,6 +152,10 @@ test(
           )
           .sort();
       const previous = await Promise.all(probes.map(results));
+      await assert.rejects(
+        verifyCourseIndexes(conn.db),
+        /COURSE_INDEX_INVALID:course_entry_ci/,
+      );
       await conn
         .model('Psychologist', psychologistSchema, 'psychologists')
         .createIndexes();
@@ -181,6 +188,7 @@ test(
         acceptancePending: true,
       });
       catalog.push(pendingIndex);
+      await verifyCourseIndexes(conn.db);
       const metrics = [];
       for (const [i, p] of probes.entries()) {
         const result = await results(p);
@@ -221,6 +229,15 @@ test(
             2,
           ) + '\n',
         );
+      await requests.dropIndex(pendingIndex.name);
+      await requests.createIndex(pendingIndex.key, {
+        name: pendingIndex.name,
+        partialFilterExpression: { acceptancePending: false },
+      });
+      await assert.rejects(
+        verifyCourseIndexes(conn.db),
+        /COURSE_INDEX_INVALID:acceptance.owner_1_acceptance.userId_1/,
+      );
     } finally {
       await conn.dropDatabase();
       await conn.close();

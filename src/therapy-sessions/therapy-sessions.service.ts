@@ -2,6 +2,10 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Error as MongooseError, Model } from 'mongoose';
 import { SessionAdmission } from '@/psychologists/session-admission';
+import {
+  isLegacyCourseSchema,
+  requirePreparedCourseSchema,
+} from '@/psychologists/course-runtime';
 import { Price } from '@/common/schemas/price.schema';
 import groupBy from '@/common/utils/group-by';
 import {
@@ -229,6 +233,20 @@ export class TherapySessionsService {
   ): Promise<TherapySessionDocument> {
     const client = await this.usersService.getById(createData.client);
     if (!client) throw new BadRequestException('Invalid client');
+    if (isLegacyCourseSchema()) {
+      if (createData.clientEntryId) requirePreparedCourseSchema();
+      return this.therapySessionModel.create({
+        ...createData,
+        dateTime: createData.dateTime ?? Date.now(),
+        psychologist: psychologistId,
+        client: client._id,
+        therapyRequest: await this.legacyRequestLink(
+          psychologistId,
+          String(client._id),
+          createData.therapyRequest,
+        ),
+      });
+    }
     const pin = new SessionAdmission(
       new CourseRecords(this.therapyRequestModel.db.db),
       psychologistId,
@@ -376,6 +394,21 @@ export class TherapySessionsService {
     updateData: UpdateTherapySessionDto,
   ): Promise<TherapySessionDocument> {
     if (!validateObjectId(id)) return null;
+    if (isLegacyCourseSchema()) {
+      if (hasOwn(updateData, 'clientEntryId')) requirePreparedCourseSchema();
+      const current = await this.getById(id);
+      if (!current) return null;
+      const patch = { ...updateData };
+      if (patch.therapyRequest) {
+        patch.therapyRequest = await this.legacyRequestLink(
+          rawId(current.psychologist?._id),
+          rawId(current.client?._id),
+          patch.therapyRequest,
+        );
+      }
+      await this.therapySessionModel.findByIdAndUpdate(id, patch);
+      return this.getById(id);
+    }
     const records = new CourseRecords(this.therapyRequestModel.db.db);
     const current = await records.sessions.findOne({ _id: oid(id) });
     if (!current) return null;
@@ -430,6 +463,31 @@ export class TherapySessionsService {
       if (!saved.matchedCount) conflict('SESSION_RELINK', id);
     }
     return this.getById(id);
+  }
+
+  private async legacyRequestLink(
+    owner: string,
+    user: string,
+    requestId?: string,
+  ) {
+    const profile = await this.psychologistsService.getById(owner, false);
+    const matches = new Set(
+      (profile?.clients ?? [])
+        .filter((entry) => rawId(entry.user) === user)
+        .map((entry) => rawId(entry.therapyRequest))
+        .filter(Boolean),
+    );
+    const inferred = matches.size === 1 ? [...matches][0] : undefined;
+    if (!requestId) return inferred;
+    const request = await this.therapyRequestModel.findById(requestId).exec();
+    if (
+      !request ||
+      (request.psychologist && rawId(request.psychologist) !== owner) ||
+      (rawId(request.user) !== user && inferred !== rawId(requestId))
+    ) {
+      throw new BadRequestException('Invalid therapy request link');
+    }
+    return requestId;
   }
 
   async remove(id: string): Promise<boolean> {

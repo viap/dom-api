@@ -14,7 +14,20 @@ import { Role } from '@/roles/enums/roles.enum';
 import { CourseArchive, CourseActor, courseVersion } from './course-archive';
 import { deletionGuard, hasSavedSession } from './session-admission';
 import { CourseOpening, manualDigest } from './course-opening';
-import { CourseRecords, conflict, oid, rawId, refs } from './course-records';
+import {
+  CourseRecords,
+  conflict,
+  idCollation,
+  oid,
+  rawId,
+  refs,
+} from './course-records';
+import {
+  isLegacyCourseSchema,
+  requirePreparedCourseSchema,
+  withLegacyRosterWrite,
+} from './course-runtime';
+import { TherapyRequestDocument } from '@/therapy-requests/schemas/therapy-request.schema';
 import { UsersService } from '@/users/users.service';
 import { CreateNewClientDto } from './dto/create-new-client.dto';
 import { CreatePsychologistDto } from './dto/create-psychologist.dto';
@@ -106,6 +119,11 @@ export class PsychologistsService {
 
   async getClients(psychologistId: string, archived = false) {
     if (!validateObjectId(String(psychologistId))) return [];
+    if (isLegacyCourseSchema()) {
+      if (archived) return [];
+      const profile = await this.getById(psychologistId);
+      return profile?.clients.filter((client) => client.user) ?? [];
+    }
     const profile = await this.psychologistModel
       .findById(psychologistId)
       .exec();
@@ -176,10 +194,12 @@ export class PsychologistsService {
   }
 
   archive() {
+    requirePreparedCourseSchema();
     return new CourseArchive(this.records());
   }
 
   async clientDetail(owner: string, entryId: string, actor: CourseActor) {
+    requirePreparedCourseSchema();
     if (!rawId(entryId)) throw new NotFoundException();
     const profile = await this.psychologistModel
       .findById(owner)
@@ -301,12 +321,15 @@ export class PsychologistsService {
   async addClientFromUser(
     psychologistId: string,
     userId: string,
+    request?: TherapyRequestDocument,
   ): Promise<boolean> {
     if (
       !validateObjectId(psychologistId) ||
       !(await this.userService.getById(userId))
     )
       return false;
+    if (isLegacyCourseSchema())
+      return this.addLegacyClient(psychologistId, userId, '', request, true);
     return new CourseOpening(this.records(), psychologistId, userId).addManual(
       '',
       true,
@@ -316,6 +339,7 @@ export class PsychologistsService {
   async addNewClient(
     psychologistId: string,
     newClient: CreateNewClientDto,
+    request?: TherapyRequestDocument,
   ): Promise<boolean> {
     if (!(await this.getById(psychologistId, false))) return false;
     const contacts = (newClient.contacts ?? []).map(
@@ -326,6 +350,22 @@ export class PsychologistsService {
     )?.username;
     const existing =
       username && (await this.userService.getByTelegramUserName(username));
+    if (isLegacyCourseSchema()) {
+      if (newClient.operationId) requirePreparedCourseSchema();
+      const user =
+        existing ||
+        (await this.userService.create({
+          name: newClient.name,
+          contacts: contacts.length ? contacts : undefined,
+        }));
+      return this.addLegacyClient(
+        psychologistId,
+        String(user._id),
+        newClient.descr || user.descr || '',
+        request,
+        false,
+      );
+    }
     const signature = manualDigest([
       newClient.name,
       newClient.descr ?? '',
@@ -376,6 +416,49 @@ export class PsychologistsService {
       false,
       { key, signature, explicit: !!newClient.operationId, provision },
     );
+  }
+
+  private async addLegacyClient(
+    owner: string,
+    user: string,
+    descr: string,
+    request: TherapyRequestDocument | undefined,
+    uniqueUser: boolean,
+  ) {
+    return withLegacyRosterWrite(async () => {
+      const records = this.records();
+      const filter = { _id: oid(owner) };
+      const profile = await records.profiles.findOne(filter, {
+        projection: { user: 1 },
+      });
+      if (
+        !(await records.ownerExists(profile)) ||
+        !(await records.users.findOne(
+          { _id: oid(user) },
+          { projection: { _id: 1 } },
+        ))
+      )
+        return false;
+      const result = await records.profiles.updateOne(
+        uniqueUser
+          ? { ...filter, 'clients.user': { $nin: refs(user) } }
+          : filter,
+        {
+          $push: {
+            clients: {
+              user: oid(user),
+              descr,
+              ...(request ? { therapyRequest: request._id } : {}),
+            },
+          },
+        },
+      );
+      return !!(
+        result.matchedCount ||
+        (uniqueUser &&
+          (await records.profiles.findOne(filter, { projection: { _id: 1 } })))
+      );
+    });
   }
 
   private async mutateClient(
@@ -440,26 +523,71 @@ export class PsychologistsService {
     return true;
   }
   async mutateEntry(owner: string, entryId: string, edit?: EditMyClientDto) {
+    requirePreparedCourseSchema();
     if (!rawId(entryId)) throw new NotFoundException();
     const rows = await this.records().entries('clientEntryId', entryId);
     const row = rows.find((r) => rawId(r.owner) === rawId(owner));
     if (!row) throw new NotFoundException();
     return this.mutateClient(owner, rawId(row.entry.user), edit, entryId);
   }
-  deleteClient(owner: string, user: string) {
+  async deleteClient(owner: string, user: string) {
+    if (isLegacyCourseSchema()) {
+      if (!validateObjectId(user))
+        throw new BadRequestException('Invalid user id');
+      const records = this.records();
+      const profile = { _id: oid(String(owner)) };
+      const matching = { user: { $in: refs(rawId(user)) } };
+      const linked = {
+        $elemMatch: { ...matching, therapyRequest: { $ne: null } },
+      };
+      const result = await records.profiles.updateOne(
+        { ...profile, clients: { $not: linked } },
+        { $pull: { clients: matching } },
+        { collation: idCollation },
+      );
+      if (
+        !result.matchedCount &&
+        (await records.profiles.findOne(
+          { ...profile, clients: linked },
+          { projection: { _id: 1 }, collation: idCollation },
+        ))
+      )
+        conflict('COURSE_PROTECTED', user);
+      return result.modifiedCount > 0;
+    }
     return this.mutateClient(owner, user);
   }
-  editPsychologistClient(owner: string, user: string, edit: EditMyClientDto) {
+  async editPsychologistClient(
+    owner: string,
+    user: string,
+    edit: EditMyClientDto,
+  ) {
+    if (isLegacyCourseSchema()) {
+      if (!validateObjectId(user))
+        throw new BadRequestException('Invalid user id');
+      await this.records().profiles.updateOne(
+        { _id: oid(String(owner)) },
+        { $set: { 'clients.$[entry].descr': edit.descr } },
+        { arrayFilters: [{ 'entry.user': { $in: refs(user) } }] },
+      );
+      return true;
+    }
     return this.mutateClient(owner, user, edit);
   }
 
   async delete(id: string): Promise<boolean> {
     if (!validateObjectId(id)) return false;
+    const legacy = isLegacyCourseSchema();
     const records = this.records();
     if (
       await records.requests.findOne(
-        { 'acceptance.owner': rawId(id), acceptancePending: true },
-        { projection: { _id: 1 } },
+        legacy
+          ? { psychologist: { $in: refs(rawId(id)) } }
+          : { 'acceptance.owner': rawId(id), acceptancePending: true },
+        {
+          projection: { _id: 1 },
+          ...(legacy ? { collation: idCollation } : {}),
+        },
       )
     )
       conflict('COURSE_PROTECTED', id);
@@ -472,7 +600,7 @@ export class PsychologistsService {
       cards.some(
         (card) =>
           !card ||
-          !rawId(card.clientEntryId) ||
+          (!legacy && !rawId(card.clientEntryId)) ||
           !rawId(card.user) ||
           card.therapyRequest != null ||
           card.status === 'archived' ||

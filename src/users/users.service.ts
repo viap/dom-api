@@ -6,6 +6,10 @@ import {
 } from '@/common/utils/mongo-sanitizer';
 import { escapeRegExp } from '@/common/utils/escape-regexp';
 import { normalizeLogin } from '@/common/utils/normalize-login';
+import {
+  isLegacyCourseSchema,
+  withLegacyRosterWrite,
+} from '@/psychologists/course-runtime';
 import { Role } from '@/roles/enums/roles.enum';
 import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -423,6 +427,12 @@ export class UsersService {
     if (!validId) {
       return null;
     }
+    return isLegacyCourseSchema()
+      ? withLegacyRosterWrite(() => this.removeWithCourseChecks(validId))
+      : this.removeWithCourseChecks(validId);
+  }
+
+  private async removeWithCourseChecks(validId: string) {
     const account = await this.userModel
       .findById(validId)
       .select('+courseUseVersion');

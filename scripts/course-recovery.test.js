@@ -20,6 +20,7 @@ const {
   docker,
   waitForExpiry,
 } = require('./fixtures/course-recovery-standalone');
+const { createCourseIndexes } = require('./fixtures/course-indexes');
 
 const observer = path.join(__dirname, 'fixtures/course-recovery-observer.js');
 const id = (i) => new mongo.ObjectId(i.toString(16).padStart(24, '0'));
@@ -87,7 +88,7 @@ function writeSigned(file, data, key) {
     { mode: 0o600 },
   );
 }
-async function boot(dir, instance, env, receipt) {
+async function boot(dir, instance) {
   const loopback = path.join(dir, 'listen.cjs');
   fs.writeFileSync(
     loopback,
@@ -99,12 +100,9 @@ async function boot(dir, instance, env, receipt) {
     execArgv: ['--require', loopback],
     silent: true,
     env: {
-      ...env,
       NODE_ENV: 'prod',
-      COURSE_LAUNCH_MODE: 'prepared',
       MONGO_URL: instance.adminUri,
       MONGO_DBNAME: instance.db.databaseName,
-      COURSE_READY_FILE: receipt,
       JWT_SECRET: randomBytes(32).toString('hex'),
       PORT: '0',
       WEBSOCKET_PORT: '0',
@@ -296,8 +294,12 @@ test(
       writer.COURSE_MANIFEST_SHA256 = ok(writer, ['plan', manifest]).sha256;
       assert.equal(ok(writer, ['apply', manifest, freeze]).entryIds, 1);
       ok(writer, ['verify', manifest, old]);
+      await createCourseIndexes(src.db);
+      assert.equal(ok(writer, ['finalize', old, freeze]).published, true);
       const original = signed(old, key),
         originalSha = sha(old);
+      const operationalReceipt = { ...original };
+      delete operationalReceipt.verifiedContent;
       assert.equal(original.historical.length, 3);
       await src.db.collection('users').deleteOne({ _id: id(3) });
       assert.equal(
@@ -557,7 +559,7 @@ test(
           refuse(target, args(old), 'RECOVERY_OUTPUT_EXISTS');
           assert.deepEqual(await state(dst.db), initial);
           assert.deepEqual(signed(restored, key), {
-            ...original,
+            ...operationalReceipt,
             target: {
               ...original.target,
               deployment: dst.host,
@@ -573,12 +575,12 @@ test(
           assert.equal(ok(target, ['ready', restored]).ready, true);
           assert.equal(await ttl(dst), false);
           assert.equal(await col.countDocuments(), 1);
+          await boot(dir, dst);
           await dst.client
             .db('admin')
             .command({ setParameter: 1, ttlMonitorEnabled: true });
           await waitForExpiry(dst.db);
           refuse(target, args(), 'RECOVERY_CONTENT_MISMATCH');
-          await boot(dir, dst, target, restored);
         },
       );
 
@@ -627,6 +629,7 @@ test(
           assert.equal(result.historical, 0);
           const prior = signed(freshOld, key);
           assert.equal(prior.origin, 'fresh-install');
+          delete prior.verifiedContent;
           assert.deepEqual(signed(output, key), {
             ...prior,
             target: { ...prior.target, deployment: renamed.host },
@@ -725,7 +728,7 @@ test(
             Object.keys(currentState).length,
           );
           assert.deepEqual(signed(rebound, key), {
-            ...original,
+            ...operationalReceipt,
             target: { ...original.target, deployment: renamed.host },
           });
           const issuedSha = sha(rebound);
@@ -739,7 +742,7 @@ test(
             diagnostics: { REQUEST_USER_MISSING: 1 },
           });
           refuse(next, ['ready', old], 'TARGET_MISMATCH');
-          await boot(dir, renamed, next, rebound);
+          await boot(dir, renamed);
           await renamed.client
             .db('admin')
             .command({ setParameter: 1, ttlMonitorEnabled: true });

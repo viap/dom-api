@@ -7,7 +7,18 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
-import { CourseRecords, conflict, rawId } from '@/psychologists/course-records';
+import {
+  CourseRecords,
+  conflict,
+  idCollation,
+  rawId,
+  refs,
+} from '@/psychologists/course-records';
+import {
+  isLegacyCourseSchema,
+  requirePreparedCourseSchema,
+} from '@/psychologists/course-runtime';
+import { SocialNetworks } from '@/common/enums/social-networks.enum';
 import {
   CourseArchive,
   courseVersion,
@@ -79,11 +90,13 @@ export class TherapyRequestsService {
   ) {}
 
   archive() {
+    requirePreparedCourseSchema();
     return new CourseArchive(new CourseRecords(this.therapyRequestModel.db.db));
   }
 
   async detail(id: string, actor: CourseActor) {
     const doc = await this.getById(id);
+    if (isLegacyCourseSchema()) return doc;
     if (!doc) throw new NotFoundException();
     const base = doc.toObject();
     try {
@@ -128,10 +141,15 @@ export class TherapyRequestsService {
     owner?: string,
   ) {
     if (owner && !rawId(owner)) return [];
-    const params = { ...filters, status: archived ? 'archived' : 'open' };
+    const legacy = isLegacyCourseSchema();
+    if (legacy && archived) return [];
+    const params = legacy
+      ? filters
+      : { ...filters, status: archived ? 'archived' : 'open' };
     const docs = owner
       ? await this.getAllForPsychologist(owner, params)
       : await this.getAll(params);
+    if (legacy) return docs;
     const counts = await new CourseRecords(
       this.therapyRequestModel.db.db,
     ).listLinkCounts(
@@ -264,8 +282,14 @@ export class TherapyRequestsService {
     return this.therapyRequestModel
       .find({
         ...safeParams,
-        status:
-          params?.status === 'archived' ? 'archived' : { $ne: 'archived' },
+        ...(!isLegacyCourseSchema()
+          ? {
+              status:
+                params?.status === 'archived'
+                  ? 'archived'
+                  : { $ne: 'archived' },
+            }
+          : {}),
       })
       .populate(submodels)
       .exec();
@@ -411,6 +435,9 @@ export class TherapyRequestsService {
         )
       : {};
 
+    const legacy = isLegacyCourseSchema();
+    if (legacy && updateData.psychologist)
+      await this.checkLegacyRequestLinks(validId, ownPsychologistId);
     const updated = await this.therapyRequestModel
       .findOneAndUpdate(
         {
@@ -426,8 +453,14 @@ export class TherapyRequestsService {
         },
         {
           $set: { ...updateData, ...analyticsPatch },
-          ...(updateData.psychologist ? { $unset: { lastTransition: 1 } } : {}),
-          $inc: { courseRevision: 1 },
+          ...(!legacy
+            ? {
+                ...(updateData.psychologist
+                  ? { $unset: { lastTransition: 1 } }
+                  : {}),
+                $inc: { courseRevision: 1 },
+              }
+            : {}),
         },
         { new: true },
       )
@@ -540,9 +573,66 @@ export class TherapyRequestsService {
     psychologistId?: string,
     choice?: AcceptTherapyRequestDto,
   ): Promise<boolean> {
+    if (isLegacyCourseSchema()) {
+      if (choice) requirePreparedCourseSchema();
+      return this.acceptLegacyRequest(therapyRequestId, psychologistId);
+    }
     return new RequestAcceptance(
       new CourseRecords(this.therapyRequestModel.db.db),
     ).accept(therapyRequestId, psychologistId, choice);
+  }
+
+  private async acceptLegacyRequest(id: string, psychologistId?: string) {
+    const validId = validateObjectId(id);
+    if (!validId) return false;
+    const claimed = await this.therapyRequestModel
+      .findOneAndUpdate(
+        {
+          _id: validId,
+          accepted: { $ne: true },
+          psychologist: psychologistId
+            ? valueToObjectId(psychologistId)
+            : { $ne: null },
+        },
+        { $set: { accepted: true } },
+      )
+      .exec();
+    if (!claimed) return false;
+    let saved = false;
+    try {
+      const request = await this.getById(validId);
+      if (!request?.psychologist) return false;
+      const owner = String(request.psychologist._id);
+      const telegramUsername = (contacts: typeof request.contacts = []) =>
+        contacts.find((contact) => contact.network === SocialNetworks.Telegram)
+          ?.username;
+      if (
+        request.user &&
+        telegramUsername(request.user.contacts) ===
+          telegramUsername(request.contacts)
+      ) {
+        saved = await this.psychologistService.addClientFromUser(
+          owner,
+          String(request.user._id),
+          request,
+        );
+      } else {
+        saved = await this.psychologistService.addNewClient(
+          owner,
+          {
+            name: request.name,
+            contacts: request.contacts,
+          },
+          request,
+        );
+      }
+      return saved;
+    } finally {
+      if (!saved)
+        await this.therapyRequestModel
+          .updateOne({ _id: validId }, { $set: { accepted: false } })
+          .exec();
+    }
   }
 
   // ownPsychologistId: a psychologist may only reject a request that is still
@@ -556,25 +646,33 @@ export class TherapyRequestsService {
       return false;
     }
 
+    const legacy = isLegacyCourseSchema();
     const rejected = await this.therapyRequestModel
       .findOneAndUpdate(
         {
           _id: validId,
           accepted: { $ne: true },
-          acceptancePending: { $ne: true },
-          status: { $ne: 'archived' },
+          ...(!legacy
+            ? {
+                acceptancePending: { $ne: true },
+                status: { $ne: 'archived' },
+              }
+            : {}),
           ...(ownPsychologistId
             ? { psychologist: valueToObjectId(ownPsychologistId) }
             : {}),
         },
-        {
-          $unset: { psychologist: 1, lastTransition: 1 },
-          $inc: { courseRevision: 1 },
-        },
+        legacy
+          ? { $unset: { psychologist: 1 } }
+          : {
+              $unset: { psychologist: 1, lastTransition: 1 },
+              $inc: { courseRevision: 1 },
+            },
       )
       .exec();
 
-    if (!rejected) await this.checkMutationConflict(validId, ownPsychologistId);
+    if (!rejected && !legacy)
+      await this.checkMutationConflict(validId, ownPsychologistId);
     return !!rejected;
   }
 
@@ -592,16 +690,37 @@ export class TherapyRequestsService {
     if (blocked) conflict('COURSE_PROTECTED', id);
   }
 
+  private async checkLegacyRequestLinks(id: string, owner?: string) {
+    const records = new CourseRecords(this.therapyRequestModel.db.db);
+    const request = { $in: refs(id.toLowerCase()) };
+    const options = { projection: { _id: 1 }, collation: idCollation };
+    const [card, session] = await Promise.all([
+      records.profiles.findOne({ 'clients.therapyRequest': request }, options),
+      records.sessions.findOne({ therapyRequest: request }, options),
+    ]);
+    if (
+      (card || session) &&
+      (!owner ||
+        (await this.therapyRequestModel.exists({
+          _id: id,
+          psychologist: owner,
+        })))
+    )
+      conflict('COURSE_PROTECTED', id);
+  }
+
   async remove(id: string): Promise<boolean> {
-    if (!validateObjectId(id)) return false;
+    const validId = validateObjectId(id);
+    if (!validId) return false;
+    if (isLegacyCourseSchema()) await this.checkLegacyRequestLinks(validId);
     const removed = await this.therapyRequestModel.findOneAndDelete({
-      _id: id,
+      _id: validId,
       acceptancePending: { $ne: true },
       status: { $ne: 'archived' },
       clientEntryId: null,
       accepted: { $ne: true },
     });
-    if (!removed) await this.checkMutationConflict(id);
+    if (!removed) await this.checkMutationConflict(validId);
     return !!removed;
   }
 }
