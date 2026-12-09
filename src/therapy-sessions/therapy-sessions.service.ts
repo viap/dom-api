@@ -20,6 +20,7 @@ import {
   refs,
   rawId,
   oid,
+  sessionPersonFilter,
 } from '@/psychologists/course-records';
 import { Currencies } from '@/psychologists/enums/currencies.enum';
 import { PsychologistsService } from '@/psychologists/psychologists.service';
@@ -54,6 +55,14 @@ const oneDay = 1000 * 60 * 60 * 24;
 
 function hasOwn(object: object, field: string): boolean {
   return Object.prototype.hasOwnProperty.call(object, field);
+}
+
+function sessionHistoryDate(value: unknown): number | null {
+  const time = value instanceof Date ? value.getTime() : value;
+  if (typeof time !== 'number') return null;
+
+  const millis = new Date(time).getTime();
+  return Number.isFinite(millis) ? millis : null;
 }
 
 @Injectable()
@@ -96,6 +105,19 @@ export class TherapySessionsService {
       .findById(validId)
       .populate(submodels)
       .exec();
+  }
+
+  async getHistorySession(id: string) {
+    const session = await this.getById(id);
+    if (!session) return null;
+
+    return {
+      ...session.toJSON(),
+      // An unstored timestamp can be defaulted to the current time on read.
+      dateTime: session.$isDefault('dateTime')
+        ? null
+        : sessionHistoryDate(session.dateTime),
+    };
   }
 
   async getStatisticForPeriod(
@@ -214,6 +236,34 @@ export class TherapySessionsService {
     } catch {
       return [];
     }
+  }
+
+  async getHistoryForPsychologistAndClient(
+    psychologistId: string,
+    clientId: string,
+  ) {
+    const owner = rawId(psychologistId);
+    const client = rawId(clientId);
+    if (!owner || !client) return [];
+
+    const sessions = await new CourseRecords(
+      this.therapySessionModel.db.db,
+    ).sessions
+      .find(sessionPersonFilter(owner, client), {
+        projection: { dateTime: 1 },
+        collation: idCollation,
+      })
+      .toArray();
+    return sessions
+      .map(({ _id, dateTime }) => ({
+        _id: String(_id),
+        dateTime: sessionHistoryDate(dateTime),
+      }))
+      .sort(
+        (a, b) =>
+          (b.dateTime ?? -Infinity) - (a.dateTime ?? -Infinity) ||
+          a._id.localeCompare(b._id),
+      );
   }
 
   async create(
