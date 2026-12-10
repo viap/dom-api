@@ -5,8 +5,7 @@ import { domainEventSchema } from '@/events/schemas/domain-event.schema';
 // Model validation only (no DB connection). validateSync exercises the
 // registered block discriminators, including the Group nested-children path and
 // the page/event isolation (§9).
-const PageModel =
-  mongoose.models.PageGroupTest || mongoose.model('PageGroupTest', pageSchema);
+const PageModel = mongoose.model('PageGroupTest', pageSchema);
 const EventModel =
   mongoose.models.EventGroupTest ||
   mongoose.model('EventGroupTest', domainEventSchema);
@@ -299,12 +298,12 @@ describe('Page group block persistence (Mongoose)', () => {
   it('runs Group layout update casting and validators before the driver operation', async () => {
     const driverUpdate = jest
       .spyOn(PageModel.collection, 'findOneAndUpdate')
-      .mockResolvedValue({ value: null } as never);
+      .mockResolvedValue(null);
     const id = new mongoose.Types.ObjectId();
 
     try {
       await PageModel.findByIdAndUpdate(
-        id,
+        id.toHexString(),
         {
           $set: {
             blocks: [
@@ -324,7 +323,7 @@ describe('Page group block persistence (Mongoose)', () => {
       driverUpdate.mockClear();
       await expect(
         PageModel.findByIdAndUpdate(
-          id,
+          id.toHexString(),
           {
             $set: {
               blocks: [
@@ -504,12 +503,12 @@ describe('EntityCollection columns persistence', () => {
   it('runs update casting and validators before the driver operation', async () => {
     const driverUpdate = jest
       .spyOn(PageModel.collection, 'findOneAndUpdate')
-      .mockResolvedValue({ value: null } as never);
+      .mockResolvedValue(null);
     const id = new mongoose.Types.ObjectId();
 
     try {
       await PageModel.findByIdAndUpdate(
-        id,
+        id.toHexString(),
         { $set: { blocks: [collection('auto')] } },
         { new: true, runValidators: true },
       );
@@ -518,7 +517,7 @@ describe('EntityCollection columns persistence', () => {
       driverUpdate.mockClear();
       await expect(
         PageModel.findByIdAndUpdate(
-          id,
+          id.toHexString(),
           { $set: { blocks: [collection(null)] } },
           { new: true, runValidators: true },
         ),
@@ -567,12 +566,12 @@ describe('EntityCollection columns persistence', () => {
     ];
     const driverUpdate = jest
       .spyOn(PageModel.collection, 'findOneAndUpdate')
-      .mockResolvedValue({ value: null } as never);
+      .mockResolvedValue(null);
     const id = new mongoose.Types.ObjectId();
 
     try {
       await PageModel.findByIdAndUpdate(
-        id,
+        id.toHexString(),
         { $set: { blocks } },
         { new: true, runValidators: true },
       );
@@ -581,7 +580,7 @@ describe('EntityCollection columns persistence', () => {
       const edited = structuredClone(blocks) as Array<Record<string, unknown>>;
       edited[0] = { ...edited[0], title: 'Edited rich text' };
       await PageModel.findByIdAndUpdate(
-        id,
+        id.toHexString(),
         { $set: { blocks: edited } },
         { new: true, runValidators: true },
       );

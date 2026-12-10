@@ -28,7 +28,7 @@ export type DomainEventDocument = DomainEvent &
 @Schema({ timestamps: true, collection: 'events' })
 export class DomainEvent {
   @Prop({ required: true, type: mongoose.Schema.Types.ObjectId, ref: 'Domain' })
-  domainId: mongoose.Schema.Types.ObjectId;
+  domainId: mongoose.Types.ObjectId;
 
   @Prop({ required: true, enum: Object.values(EventType) })
   type: EventType;
@@ -112,10 +112,10 @@ export class DomainEvent {
   schedule?: EventScheduleStored;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Location' })
-  locationId?: mongoose.Schema.Types.ObjectId;
+  locationId?: mongoose.Types.ObjectId;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Media' })
-  mediaId?: mongoose.Schema.Types.ObjectId;
+  mediaId?: mongoose.Types.ObjectId;
 
   @Prop({ type: Number, min: 1, max: 3 })
   mediaZoom?: number;
@@ -125,21 +125,21 @@ export class DomainEvent {
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Person' }],
     default: [],
   })
-  speakerIds: mongoose.Schema.Types.ObjectId[];
+  speakerIds: mongoose.Types.ObjectId[];
 
   @Prop({
     required: true,
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Person' }],
     default: [],
   })
-  organizerIds: mongoose.Schema.Types.ObjectId[];
+  organizerIds: mongoose.Types.ObjectId[];
 
   @Prop({
     required: true,
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Partner' }],
     default: [],
   })
-  partnerIds: mongoose.Schema.Types.ObjectId[];
+  partnerIds: mongoose.Types.ObjectId[];
 
   @Prop({
     required: true,

@@ -4,7 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model } from 'mongoose';
+import { QueryFilter, Model } from 'mongoose';
 import {
   safeFindParams,
   sanitizeDateRange,
@@ -65,7 +65,7 @@ export class SchedulesService {
     queryParams: ScheduleQueryParams = {},
   ): Promise<ScheduleDocument[]> {
     const safeParams = safeFindParams(queryParams);
-    const query: FilterQuery<ScheduleDocument> = {};
+    const query: QueryFilter<ScheduleDocument> = {};
 
     if (safeParams.room && typeof safeParams.room === 'string') {
       const validRoomId = validateObjectId(safeParams.room);
@@ -82,7 +82,7 @@ export class SchedulesService {
     }
 
     if (safeParams.type) {
-      query.type = safeParams.type;
+      query.type = safeParams.type as ScheduleType;
     }
 
     if (safeParams.isActive !== undefined) {
@@ -193,7 +193,7 @@ export class SchedulesService {
       throw new NotFoundException('Company not found');
     }
 
-    const query: FilterQuery<ScheduleDocument> = {
+    const query: QueryFilter<ScheduleDocument> = {
       $or: [
         { company: validCompanyId },
         { room: { $in: await this.getRoomIdsByCompany(companyId) } },

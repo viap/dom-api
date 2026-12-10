@@ -298,7 +298,11 @@ const groupChildBaseSchema = pageBlockBaseSchema.clone();
 
 export const groupBlockSchema = new mongoose.Schema(
   {
-    layout: { type: String, enum: Object.values(GroupLayout) },
+    layout: {
+      type: String,
+      enum: Object.values(GroupLayout),
+      allowNull: false,
+    },
     blocks: {
       type: [groupChildBaseSchema],
       default: [],

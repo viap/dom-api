@@ -45,7 +45,7 @@ const applicationApplicantSchema = new mongoose.Schema(
 @Schema({ timestamps: true })
 export class Application {
   @Prop({ required: true, type: mongoose.Schema.Types.ObjectId, ref: 'Domain' })
-  domainId: mongoose.Schema.Types.ObjectId;
+  domainId: mongoose.Types.ObjectId;
 
   @Prop({ required: true, enum: Object.values(ApplicationFormType) })
   formType: ApplicationFormType;
@@ -60,7 +60,7 @@ export class Application {
   })
   source?: {
     entityType?: string;
-    entityId?: mongoose.Schema.Types.ObjectId;
+    entityId?: mongoose.Types.ObjectId;
     utm?: Record<string, string>;
   };
 
@@ -100,7 +100,7 @@ export class Application {
   })
   notes: Array<{
     text: string;
-    authorId: mongoose.Schema.Types.ObjectId;
+    authorId: mongoose.Types.ObjectId;
     createdAt: string;
   }>;
 

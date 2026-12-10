@@ -62,7 +62,7 @@ type ApplicationMessageViewSource = {
 };
 
 type ApplicationThreadAggregate = {
-  _id: unknown;
+  _id: Types.ObjectId | string;
   lastMessageAt: Date;
 };
 

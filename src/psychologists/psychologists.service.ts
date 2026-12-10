@@ -623,7 +623,7 @@ export class PsychologistsService {
       clients: current.clients ?? null,
       $or: [{ courseLocks: null }, { courseLocks: {} }],
     });
-    if (!profile.value) {
+    if (!profile) {
       if (
         await records.profiles.findOne(
           { _id: oid(id) },
@@ -633,7 +633,7 @@ export class PsychologistsService {
         conflict('COURSE_PROTECTED', id);
       return false;
     }
-    const user = await this.userService.getById(rawId(profile.value.user));
+    const user = await this.userService.getById(rawId(profile.user));
     if (user) {
       user.roles = removeItems<Role>(user.roles, [Role.Psychologist]);
       await user.save();

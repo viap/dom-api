@@ -93,9 +93,21 @@ export function classifyLink(facts: LinkFacts): LinkState {
   return 'pair';
 }
 
+// Keep legacy records raw on read. The driver requires known array fields
+// for typed $push and $pull operations.
+type CourseCollection<Arrays extends mongo.Document> = mongo.Collection &
+  Pick<mongo.Collection<Arrays>, 'updateOne'>;
+
 export class CourseRecords {
-  readonly profiles = this.db.collection('psychologists');
-  readonly requests = this.db.collection('therapyrequests');
+  readonly profiles = this.db.collection('psychologists') as CourseCollection<{
+    clients?: Entry[];
+    sessionAdmissions?: mongo.Document[];
+  }>;
+  readonly requests = this.db.collection(
+    'therapyrequests',
+  ) as CourseCollection<{
+    history?: Entry['history'];
+  }>;
   readonly users = this.db.collection('users');
   readonly sessions = this.db.collection('therapysessions');
   constructor(readonly db: mongo.Db) {}

@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { escapeRegExp } from '@/common/utils/escape-regexp';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { QueryFilter, Model, Types } from 'mongoose';
 import { findRanked, RandomOrdering } from '@/common/utils/ranked-query';
 import {
   parsePaginationLimit,
@@ -159,7 +159,7 @@ export class PartnersService {
     limit: number,
     ordering?: RandomOrdering,
   ): Promise<Array<{ id: string; label: string }>> {
-    const query: FilterQuery<PartnerDocument> = { isPublished: true };
+    const query: QueryFilter<PartnerDocument> = { isPublished: true };
     if (filters.types?.length) query.type = { $in: filters.types };
     const partners = await findRanked(
       this.partnerModel,
@@ -182,7 +182,7 @@ export class PartnersService {
     signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
-    const query: FilterQuery<PartnerDocument> = { isPublished: true };
+    const query: QueryFilter<PartnerDocument> = { isPublished: true };
     if (filters.types?.length) query.type = { $in: filters.types };
     const partners = await findRanked(
       this.partnerModel,
@@ -332,7 +332,7 @@ export class PartnersService {
       return;
     }
 
-    const query: FilterQuery<PartnerDocument> = { slug };
+    const query: QueryFilter<PartnerDocument> = { slug };
     if (excludeId) {
       query._id = { $ne: new Types.ObjectId(excludeId) };
     }

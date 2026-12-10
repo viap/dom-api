@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Error as MongooseError, Model } from 'mongoose';
+import { Error as MongooseError, Model, Types } from 'mongoose';
 import { SessionAdmission } from '@/psychologists/session-admission';
 import {
   isLegacyCourseSchema,
@@ -53,6 +53,15 @@ const submodels = [
 
 const oneDay = 1000 * 60 * 60 * 24;
 
+type StoredTherapySession = Omit<
+  TherapySession,
+  'psychologist' | 'client' | 'therapyRequest'
+> & {
+  psychologist: Types.ObjectId | string;
+  client: Types.ObjectId | string;
+  therapyRequest?: Types.ObjectId | string;
+};
+
 function hasOwn(object: object, field: string): boolean {
   return Object.prototype.hasOwnProperty.call(object, field);
 }
@@ -69,7 +78,13 @@ function sessionHistoryDate(value: unknown): number | null {
 export class TherapySessionsService {
   constructor(
     @InjectModel(TherapySession.name)
-    private therapySessionModel: Model<TherapySessionDocument>,
+    private therapySessionModel: Model<
+      StoredTherapySession,
+      object,
+      object,
+      object,
+      TherapySessionDocument
+    >,
     @InjectModel(TherapyRequest.name)
     private therapyRequestModel: Model<TherapyRequestDocument>,
     private psychologistsService: PsychologistsService,
@@ -160,7 +175,7 @@ export class TherapySessionsService {
     for (let i = 0; i < sessions.length; i++) {
       const session = sessions[i];
       sessionNumbers[sessionIndex(session)] =
-        await this.therapySessionModel.count({
+        await this.therapySessionModel.countDocuments({
           $and: [
             { psychologist: session.psychologist._id },
             { client: session.client._id },
@@ -546,7 +561,8 @@ export class TherapySessionsService {
       therapySession &&
       Date.now() - therapySession.createdAt.getTime() < oneDay * 7
     ) {
-      return !!(await therapySession.deleteOne());
+      const result = await therapySession.deleteOne();
+      return result.deletedCount === 1;
     }
 
     return false;

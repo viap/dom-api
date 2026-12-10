@@ -7,7 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Error, FilterQuery, Model } from 'mongoose';
+import { Error, QueryFilter, Model } from 'mongoose';
 import { UserContext } from '../../common/user-context/user-context.interface';
 import {
   safeFindParams,
@@ -210,7 +210,7 @@ export class BookingsService {
     queryParams: BookingQueryParams = {},
   ): Promise<BookingDocument[]> {
     const safeParams = safeFindParams(queryParams);
-    const query: FilterQuery<BookingDocument> = {};
+    const query: QueryFilter<BookingDocument> = {};
 
     if (safeParams.room && typeof safeParams.room === 'string') {
       const validRoomId = validateObjectId(safeParams.room);
@@ -240,7 +240,7 @@ export class BookingsService {
     }
 
     if (safeParams.status) {
-      query.status = safeParams.status;
+      query.status = safeParams.status as BookingStatus;
     }
 
     // Date range filtering
@@ -249,7 +249,7 @@ export class BookingsService {
         safeParams.startDate as string,
         safeParams.endDate as string,
       );
-      const dateQuery: FilterQuery<BookingDocument> = {};
+      const dateQuery: { $gte?: Date; $lte?: Date } = {};
 
       if (from) {
         dateQuery.$gte = new Date(from);
@@ -320,10 +320,10 @@ export class BookingsService {
     }
 
     const safeParams = safeFindParams(queryParams);
-    const query: FilterQuery<BookingDocument> = { bookedBy: validUserId };
+    const query: QueryFilter<BookingDocument> = { bookedBy: validUserId };
 
     if (safeParams.status) {
-      query.status = safeParams.status;
+      query.status = safeParams.status as BookingStatus;
     }
 
     if (safeParams.upcoming === 'true') {
@@ -353,7 +353,7 @@ export class BookingsService {
       throw new NotFoundException('Room not found');
     }
 
-    const query: FilterQuery<BookingDocument> = {
+    const query: QueryFilter<BookingDocument> = {
       room: validRoomId,
       status: { $in: [BookingStatus.CONFIRMED, BookingStatus.PENDING] },
     };
@@ -398,7 +398,7 @@ export class BookingsService {
     queryParams: BookingQueryParams = {},
   ): Promise<BookingDocument[]> {
     const safeParams = safeFindParams(queryParams);
-    const query: FilterQuery<BookingDocument> = {
+    const query: QueryFilter<BookingDocument> = {
       status: BookingStatus.PENDING,
     };
 
@@ -630,7 +630,7 @@ export class BookingsService {
     }
 
     // Check for overlapping bookings
-    const query: FilterQuery<BookingDocument> = {
+    const query: QueryFilter<BookingDocument> = {
       room: validRoomId,
       status: { $in: [BookingStatus.CONFIRMED, BookingStatus.PENDING] },
       $or: [
@@ -823,7 +823,7 @@ export class BookingsService {
     userId?: string,
     limit = 10,
   ): Promise<BookingDocument[]> {
-    const query: FilterQuery<BookingDocument> = {
+    const query: QueryFilter<BookingDocument> = {
       startDateTime: { $gte: new Date() },
       status: { $in: [BookingStatus.CONFIRMED, BookingStatus.PENDING] },
     };
@@ -855,7 +855,7 @@ export class BookingsService {
       throw new BadRequestException('Invalid room ID format');
     }
 
-    const query: FilterQuery<BookingDocument> = {
+    const query: QueryFilter<BookingDocument> = {
       room: validRoomId,
       status: { $in: [BookingStatus.CONFIRMED, BookingStatus.PENDING] },
       $or: [

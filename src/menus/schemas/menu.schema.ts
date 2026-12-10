@@ -14,7 +14,7 @@ export class Menu {
   title?: string;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Page' })
-  pageId?: mongoose.Schema.Types.ObjectId;
+  pageId?: mongoose.Types.ObjectId;
 
   @Prop({ required: true, default: true })
   isActive: boolean;
