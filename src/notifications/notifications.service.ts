@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import mongoose, { FilterQuery, Model } from 'mongoose';
+import mongoose, { QueryFilter, Model } from 'mongoose';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { Role } from '@/roles/enums/roles.enum';
 import { valueToObjectId } from '@/common/utils/value-to-object-id';
@@ -93,7 +93,7 @@ export class NotificationsService {
   }
 
   async getAllActive(
-    extraFilters: Array<FilterQuery<Notification>> = [],
+    extraFilters: Array<QueryFilter<Notification>> = [],
     needPopulate = false,
   ): Promise<Array<NotificationDocument>> {
     return await this.notificationModel
@@ -308,6 +308,6 @@ export class NotificationsService {
   }
 
   async remove(id: string): Promise<boolean> {
-    return !!(await this.notificationModel.findByIdAndRemove(id).exec());
+    return !!(await this.notificationModel.findByIdAndDelete(id).exec());
   }
 }

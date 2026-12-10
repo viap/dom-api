@@ -5,7 +5,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { QueryFilter, Model, Types } from 'mongoose';
 import ExcelJS from 'exceljs';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import {
@@ -1288,7 +1288,7 @@ export class TherapyRequestAnalyticsService {
     query: TherapyRequestAnalyticsQuery,
     options: {
       capped?: boolean;
-      filter?: FilterQuery<TherapyRequestDocument>;
+      filter?: QueryFilter<TherapyRequestDocument>;
       limit?: number;
       offset?: number;
     } = { capped: true },
@@ -2138,8 +2138,8 @@ export class TherapyRequestAnalyticsService {
   private buildRequestFilter(
     query: TherapyRequestAnalyticsQuery,
     options: { includeDateFilters?: boolean } = { includeDateFilters: true },
-  ): FilterQuery<TherapyRequestDocument> {
-    const filter: FilterQuery<TherapyRequestDocument> = {};
+  ): QueryFilter<TherapyRequestDocument> {
+    const filter: QueryFilter<TherapyRequestDocument> = {};
 
     if (options.includeDateFilters !== false) {
       const dateRange = this.parseDateRange(query);
@@ -2148,28 +2148,20 @@ export class TherapyRequestAnalyticsService {
       }
     }
 
-    if (
-      query.clientGender &&
-      Object.values(TherapyRequestClientGender).includes(
-        query.clientGender as TherapyRequestClientGender,
-      )
-    ) {
+    const clientGender = query.clientGender as TherapyRequestClientGender;
+    if (Object.values(TherapyRequestClientGender).includes(clientGender)) {
       filter.clientGender =
-        query.clientGender === TherapyRequestClientGender.Unknown
+        clientGender === TherapyRequestClientGender.Unknown
           ? { $in: [TherapyRequestClientGender.Unknown, null] }
-          : query.clientGender;
+          : clientGender;
     }
 
-    if (
-      query.requestCategory &&
-      Object.values(TherapyRequestCategory).includes(
-        query.requestCategory as TherapyRequestCategory,
-      )
-    ) {
+    const requestCategory = query.requestCategory as TherapyRequestCategory;
+    if (Object.values(TherapyRequestCategory).includes(requestCategory)) {
       filter.requestCategory =
-        query.requestCategory === TherapyRequestCategory.Unknown
+        requestCategory === TherapyRequestCategory.Unknown
           ? { $in: [TherapyRequestCategory.Unknown, null] }
-          : query.requestCategory;
+          : requestCategory;
     }
 
     const psychologist = validateObjectId(query.psychologist);
@@ -2222,7 +2214,7 @@ export class TherapyRequestAnalyticsService {
   }
 
   private async countUnlinkedSessions(query: TherapyRequestAnalyticsQuery) {
-    const sessionFilter: FilterQuery<TherapySessionDocument> = {
+    const sessionFilter: QueryFilter<TherapySessionDocument> = {
       therapyRequest: { $exists: false },
     };
     const dateRange = this.parseDateRange(query);

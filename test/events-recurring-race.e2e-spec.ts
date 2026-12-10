@@ -2,6 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import mongoose, { Connection, Model, Types } from 'mongoose';
 import { EventsService } from '@/events/events.service';
 import { EventStatus } from '@/events/enums/event-status.enum';
+import { EventType } from '@/events/enums/event-type.enum';
 import {
   DomainEvent,
   DomainEventDocument,
@@ -67,7 +68,7 @@ describe('recurring Event concurrent completion', () => {
     const now = new Date('2026-09-10T12:00:00.000Z');
     const commonEventFields = {
       domainId,
-      type: 'seminar',
+      type: EventType.Seminar,
       speakerIds: [],
       organizerIds: [],
       partnerIds: [],
@@ -145,7 +146,7 @@ describe('recurring Event concurrent completion', () => {
     const domainId = new Types.ObjectId();
     const recurring = await model.create({
       domainId,
-      type: 'seminar',
+      type: EventType.Seminar,
       status: EventStatus.Completed,
       title: 'Completed recurring Event',
       slug: 'completed-recurring-event',
@@ -198,7 +199,7 @@ describe('recurring Event concurrent completion', () => {
     const domainId = new Types.ObjectId();
     const created = await model.create({
       domainId,
-      type: 'seminar',
+      type: EventType.Seminar,
       status: EventStatus.Planned,
       title: 'Concurrent series',
       slug: 'concurrent-series',

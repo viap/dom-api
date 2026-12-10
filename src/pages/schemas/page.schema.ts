@@ -20,7 +20,7 @@ export type PageDocument = Page &
 @Schema({ timestamps: true })
 export class Page {
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Domain' })
-  domainId?: mongoose.Schema.Types.ObjectId;
+  domainId?: mongoose.Types.ObjectId;
 
   @Prop({ required: true, trim: true })
   slug: string;

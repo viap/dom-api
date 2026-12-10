@@ -40,7 +40,7 @@ import { UpdatePageDto } from './dto/update-page.dto';
 import { PageStatus } from './enums/page-status.enum';
 import { PageQueryParams } from './types/query-params.interface';
 import { Page, PageDocument } from './schemas/page.schema';
-import { PageBlock, PageRootBlock } from './types/page-block.interface';
+import { PageRootBlock } from './types/page-block.interface';
 import { EntityCollectionEntityType } from './enums/entity-collection-entity-type.enum';
 import { PeopleEntityCollectionFilters } from '@/people/types/entity-collection-filters.interface';
 import { PartnerEntityCollectionFilters } from '@/partners/types/entity-collection-filters.interface';
@@ -63,9 +63,8 @@ type PageReference = {
   status?: PageStatus;
 };
 
-type PublicPageSource = {
-  blocks?: Array<PageBlock | Record<string, unknown>>;
-} & Record<string, unknown>;
+type PublicPageSource = Pick<PageDocument, '_id' | 'domainId'> &
+  Partial<Pick<PageDocument, 'blocks' | 'isTitleVisible'>>;
 
 export type EntityCollectionPreviewInput = (
   | {
@@ -262,7 +261,7 @@ export class PagesService {
       .exec();
 
     const normalizedPages = pages.map((page) =>
-      this.normalizePageTitleVisibility(page as Record<string, unknown>),
+      this.normalizePageTitleVisibility(page),
     );
 
     return toBulkResolveResponse({
@@ -370,9 +369,7 @@ export class PagesService {
       .lean()
       .exec();
 
-    return pages.map((page) =>
-      this.normalizePageTitleVisibility(page as Record<string, unknown>),
-    );
+    return pages.map((page) => this.normalizePageTitleVisibility(page));
   }
 
   async findAllAdmin(
@@ -393,9 +390,7 @@ export class PagesService {
       .lean()
       .exec();
 
-    return pages.map((page) =>
-      this.normalizePageTitleVisibility(page as Record<string, unknown>),
-    );
+    return pages.map((page) => this.normalizePageTitleVisibility(page));
   }
 
   async findAllByDomainIdAdmin(queryParams: {
@@ -426,9 +421,7 @@ export class PagesService {
       .lean()
       .exec();
 
-    return pages.map((page) =>
-      this.normalizePageTitleVisibility(page as Record<string, unknown>),
-    );
+    return pages.map((page) => this.normalizePageTitleVisibility(page));
   }
 
   async findAdminOne(id: string): Promise<PageDocument> {
@@ -442,7 +435,7 @@ export class PagesService {
       throw new NotFoundException('Page not found');
     }
 
-    return this.normalizePageTitleVisibility(page as Record<string, unknown>);
+    return this.normalizePageTitleVisibility(page);
   }
 
   async update(
@@ -572,7 +565,7 @@ export class PagesService {
       throw new NotFoundException('Page not found');
     }
 
-    return this.normalizePageTitleVisibility(page as Record<string, unknown>);
+    return this.normalizePageTitleVisibility(page);
   }
 
   async remove(id: string): Promise<boolean> {
@@ -958,9 +951,9 @@ export class PagesService {
     );
 
     return this.normalizePageTitleVisibility({
-      ...(page as unknown as PageDocument),
-      blocks: publicBlocks as mongoose.Types.Array<PageBlock>,
-    } as unknown as Record<string, unknown>);
+      ...page,
+      blocks: publicBlocks,
+    });
   }
 
   private toIdString(value: unknown): string | undefined {
@@ -971,7 +964,7 @@ export class PagesService {
   }
 
   private normalizePageTitleVisibility(
-    page: Record<string, unknown>,
+    page: Partial<Pick<PageDocument, 'blocks' | 'isTitleVisible'>>,
   ): PageDocument {
     return {
       ...(page as unknown as PageDocument),
@@ -979,12 +972,12 @@ export class PagesService {
     } as PageDocument;
   }
 
-  private toPageReference(page: Record<string, unknown>): PageReference {
-    return {
-      _id: page._id as mongoose.Types.ObjectId | string,
-      slug: page.slug as string,
-      domainId: page.domainId as mongoose.Types.ObjectId | string | undefined,
-      status: page.status as PageStatus | undefined,
-    };
+  private toPageReference({
+    _id,
+    slug,
+    domainId,
+    status,
+  }: PageReference): PageReference {
+    return { _id, slug, domainId, status };
   }
 }

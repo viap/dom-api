@@ -206,7 +206,7 @@ export class CourseOpening {
     const release = {
       $unset: { [path]: '', [this.lockPath]: '' },
       $inc: { [this.versionPath]: 1 },
-    };
+    } as const;
     const abort = {
       ...release,
       $unset: {

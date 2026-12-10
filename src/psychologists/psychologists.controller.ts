@@ -225,7 +225,10 @@ export class PsychologistsController {
   ): Promise<boolean> {
     const psychologist = await this.getMe(request);
     if (psychologist) {
-      return this.psychologistService.deleteClient(psychologist._id, userId);
+      return this.psychologistService.deleteClient(
+        String(psychologist._id),
+        userId,
+      );
     }
     return false;
   }

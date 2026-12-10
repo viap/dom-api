@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { QueryFilter, Model, Types } from 'mongoose';
 import { escapeRegExp } from '@/common/utils/escape-regexp';
 import { findRanked, RandomOrdering } from '@/common/utils/ranked-query';
 import {
@@ -294,8 +294,8 @@ export class PeopleService {
 
   private buildDynamicSummaryQuery(
     filters: PeopleEntityCollectionFilters,
-  ): FilterQuery<PersonDocument> {
-    const query: FilterQuery<PersonDocument> = { isPublished: true };
+  ): QueryFilter<PersonDocument> {
+    const query: QueryFilter<PersonDocument> = { isPublished: true };
     if (filters.roles?.length) query.roles = { $in: filters.roles };
     if (filters.specializations?.length) {
       query.specializations = {
@@ -551,7 +551,7 @@ export class PeopleService {
       return;
     }
 
-    const query: FilterQuery<PersonDocument> = { slug };
+    const query: QueryFilter<PersonDocument> = { slug };
     if (excludeId) {
       query._id = { $ne: new Types.ObjectId(excludeId) };
     }

@@ -15,7 +15,7 @@ describe('NotificationsService', () => {
     findByIdAndUpdate: jest.Mock;
     findOneAndUpdate: jest.Mock;
     findOne: jest.Mock;
-    findByIdAndRemove: jest.Mock;
+    findByIdAndDelete: jest.Mock;
   };
   let mockUsersService: {
     getById: jest.Mock;
@@ -29,7 +29,7 @@ describe('NotificationsService', () => {
       findByIdAndUpdate: jest.fn(),
       findOneAndUpdate: jest.fn(),
       findOne: jest.fn(),
-      findByIdAndRemove: jest.fn(),
+      findByIdAndDelete: jest.fn(),
     };
 
     mockUsersService = {
