@@ -134,6 +134,8 @@ export function safeFindParams(
 /**
  * Validates array of role strings
  */
+export function validateRoles<T extends string>(roles: readonly T[]): T[];
+export function validateRoles(roles: unknown): string[];
 export function validateRoles(roles: unknown): string[] {
   if (!Array.isArray(roles)) {
     return [];

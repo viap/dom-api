@@ -138,7 +138,7 @@ mongoDescribe('offline course cutover on standalone MongoDB', () => {
     'invalid revision',
     'dangling user',
   ])('preserves and diagnoses %s', async (kind) => {
-    const p = c.db.collection('psychologists'),
+    const p = c.db.collection<{ clients: mongo.Document[] }>('psychologists'),
       r = c.db.collection('therapyrequests');
     if (kind === 'null ID' || kind === 'invalid ID')
       await p.updateOne(
@@ -297,12 +297,14 @@ mongoDescribe('offline course cutover on standalone MongoDB', () => {
     'financial value',
     'new namespace',
   ])('detects protected delta: %s', async (change) => {
-    await c.db.collection('psychologists').updateOne(
-      { _id: owner },
-      {
-        $push: { clients: { user, descr: 'other', clientEntryId: newId() } },
-      },
-    );
+    await c.db
+      .collection<{ clients: mongo.Document[] }>('psychologists')
+      .updateOne(
+        { _id: owner },
+        {
+          $push: { clients: { user, descr: 'other', clientEntryId: newId() } },
+        },
+      );
     const m = await manifest();
     await apply(c.db, key, m);
     const sessions = c.db.collection('therapysessions'),
@@ -398,7 +400,7 @@ mongoDescribe('offline course cutover on standalone MongoDB', () => {
     expect(spy).toHaveBeenCalledTimes(3);
     spy.mockRestore();
     await other.db
-      .collection('psychologists')
+      .collection<{ clients: mongo.Document[] }>('psychologists')
       .updateOne(
         { _id: owner },
         { $push: { clients: { user, clientEntryId: newId() } } },
@@ -482,7 +484,9 @@ mongoDescribe('offline course cutover on standalone MongoDB', () => {
     'index catalog',
   ])('fails closed and preserves the fixture on %s', async (kind) => {
     const m = await manifest(),
-      profiles = c.db.collection('psychologists'),
+      profiles = c.db.collection<{ clients: mongo.Document[] }>(
+        'psychologists',
+      ),
       requests = c.db.collection('therapyrequests'),
       meetings = c.db.collection('therapysessions');
     if (kind === 'empty id')
@@ -574,7 +578,7 @@ mongoDescribe('offline course cutover on standalone MongoDB', () => {
     const s = await snapshot(c.db, key),
       id = newId();
     await c.db
-      .collection('psychologists')
+      .collection<{ clients: mongo.Document[] }>('psychologists')
       .updateOne(
         { _id: owner },
         { $push: { clients: { user, clientEntryId: id.toUpperCase() } } },

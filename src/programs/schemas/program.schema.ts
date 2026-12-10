@@ -15,7 +15,7 @@ export type ProgramDocument = Program &
 @Schema({ timestamps: true })
 export class Program {
   @Prop({ required: true, type: mongoose.Schema.Types.ObjectId, ref: 'Domain' })
-  domainId: mongoose.Schema.Types.ObjectId;
+  domainId: mongoose.Types.ObjectId;
 
   @Prop({ required: true, enum: Object.values(ProgramKind) })
   kind: ProgramKind;
@@ -56,21 +56,21 @@ export class Program {
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Person' }],
     default: [],
   })
-  speakerIds: mongoose.Schema.Types.ObjectId[];
+  speakerIds: mongoose.Types.ObjectId[];
 
   @Prop({
     required: true,
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Person' }],
     default: [],
   })
-  organizerIds: mongoose.Schema.Types.ObjectId[];
+  organizerIds: mongoose.Types.ObjectId[];
 
   @Prop({
     required: true,
     type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Partner' }],
     default: [],
   })
-  partnerIds: mongoose.Schema.Types.ObjectId[];
+  partnerIds: mongoose.Types.ObjectId[];
 
   @Prop({ required: true, default: 1 })
   schemaVersion: number;

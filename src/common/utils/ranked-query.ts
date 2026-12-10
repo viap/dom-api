@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
-import type { FilterQuery, Model, SortOrder } from 'mongoose';
+import type { QueryFilter, Model, SortOrder } from 'mongoose';
 
 import {
   RANDOM_PUBLIC_SCAN_CONCURRENCY,
@@ -350,7 +350,7 @@ async function selectDefaultDocuments<T>(
 /** One query path preserves projections and Default database ordering. */
 export async function findRanked<T>(
   model: Model<T>,
-  query: FilterQuery<T>,
+  query: QueryFilter<T>,
   projection: Record<string, 1>,
   sort: Record<string, SortOrder>,
   limit: number,

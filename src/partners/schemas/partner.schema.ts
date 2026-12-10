@@ -22,7 +22,7 @@ export class Partner {
   description: string;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Media' })
-  logoId?: mongoose.Schema.Types.ObjectId;
+  logoId?: mongoose.Types.ObjectId;
 
   @Prop({ required: true, schema: partnerLinkSchema, default: [] })
   links: Array<PartnerLink>;

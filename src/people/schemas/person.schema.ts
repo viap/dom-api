@@ -48,7 +48,7 @@ export class Person {
   services: Array<PersonService>;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Location' })
-  workLocationId?: mongoose.Schema.Types.ObjectId;
+  workLocationId?: mongoose.Types.ObjectId;
 
   @Prop({ type: [String], default: [] })
   specializations: string[];
@@ -114,7 +114,7 @@ export class Person {
   languages: Languages[];
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Media' })
-  photoId?: mongoose.Schema.Types.ObjectId;
+  photoId?: mongoose.Types.ObjectId;
 
   @Prop({ required: true, schema: contactSchema, default: [] })
   contacts: Array<Contact>;

@@ -860,7 +860,7 @@ type ResolveDynamicSelection = (
 const orderingLogger = new Logger('PublicCollectionOrdering');
 
 export async function toPublicBlocks(
-  blocks: Array<PageBlock | Record<string, unknown>>,
+  blocks: unknown[],
   services: PublicBlockServices,
   context: Omit<DynamicEntityCollectionResolutionContext, 'owner'> & {
     owner: PersistedEntityCollectionOwner;
@@ -904,13 +904,12 @@ export async function toPublicBlocks(
       return load();
     }
   };
-  const visibleBlocks = blocks.filter((block) => {
-    if (!block || typeof block !== 'object') {
-      return false;
-    }
-    const typedBlock = block as Record<string, unknown>;
-    return typedBlock.isVisible !== false;
-  });
+  const visibleBlocks = blocks.filter(
+    (block): block is Record<string, unknown> =>
+      !!block &&
+      typeof block === 'object' &&
+      (block as Record<string, unknown>).isVisible !== false,
+  );
   const resolvedBlocks = await Promise.all(
     visibleBlocks.map((block) =>
       toPublicOneBlock(block, services, context, 0, resolveSelection),

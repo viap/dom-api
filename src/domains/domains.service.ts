@@ -186,7 +186,10 @@ export class DomainsService {
     return domain as DomainDocument;
   }
 
-  private async ensureUniqueness(code: string, slug: string): Promise<void> {
+  private async ensureUniqueness(
+    code: DomainCode,
+    slug: string,
+  ): Promise<void> {
     const [existingByCode, existingBySlug] = await Promise.all([
       this.domainModel.findOne({ code }),
       this.domainModel.findOne({ slug }),

@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { QueryFilter, Model, Types } from 'mongoose';
 import {
   findRanked,
   RandomOrdering,
@@ -992,7 +992,7 @@ export class EventsService {
   }
 
   private applyTemporalFilter(
-    query: FilterQuery<DomainEventDocument>,
+    query: QueryFilter<DomainEventDocument>,
     filters: EventEntityCollectionFilters,
     now: Date,
   ): void {
@@ -1044,7 +1044,7 @@ export class EventsService {
         ],
       });
     } else if (temporal?.mode === 'custom') {
-      const manualRange: FilterQuery<DomainEventDocument> = {
+      const manualRange: QueryFilter<DomainEventDocument> = {
         'schedule.mode': { $ne: 'recurring' },
       };
       if (temporal.from) {
@@ -1058,7 +1058,7 @@ export class EventsService {
           $lt: eventDateToUtcStartIsoString(nextDate),
         };
       }
-      const recurringRange: FilterQuery<DomainEventDocument> = {
+      const recurringRange: QueryFilter<DomainEventDocument> = {
         'schedule.mode': 'recurring',
         status: { $in: ACTIVE_EVENT_STATUSES },
         'schedule.hasActiveOccurrences': true,
@@ -1079,8 +1079,8 @@ export class EventsService {
   }
 
   private appendQueryAnd(
-    query: FilterQuery<DomainEventDocument>,
-    condition: FilterQuery<DomainEventDocument>,
+    query: QueryFilter<DomainEventDocument>,
+    condition: QueryFilter<DomainEventDocument>,
   ): void {
     const existing = Array.isArray(query.$and) ? query.$and : [];
     query.$and = [...existing, condition];
@@ -1103,8 +1103,8 @@ export class EventsService {
   private buildDynamicSummaryQuery(
     filters: EventEntityCollectionFilters,
     domainIds: string[],
-  ): FilterQuery<DomainEventDocument> {
-    const query: FilterQuery<DomainEventDocument> = {
+  ): QueryFilter<DomainEventDocument> {
+    const query: QueryFilter<DomainEventDocument> = {
       domainId: { $in: domainIds },
       status: {
         $in:
@@ -1126,7 +1126,7 @@ export class EventsService {
   }
 
   private async findDynamicSummaryQuery(
-    query: FilterQuery<DomainEventDocument>,
+    query: QueryFilter<DomainEventDocument>,
     sort: Record<string, 1 | -1>,
     limit: number,
     ordering?: RandomOrdering,
@@ -1158,7 +1158,7 @@ export class EventsService {
   }
 
   private findDynamicPreviewQuery(
-    query: FilterQuery<DomainEventDocument>,
+    query: QueryFilter<DomainEventDocument>,
     sort: Record<string, 1 | -1>,
     limit: number,
     ordering?: RandomOrdering,
@@ -1359,7 +1359,7 @@ export class EventsService {
     now = new Date(),
     id?: string,
   ): Promise<void> {
-    const query: FilterQuery<DomainEventDocument> = {
+    const query: QueryFilter<DomainEventDocument> = {
       status: { $in: ACTIVE_EVENT_STATUSES },
       'schedule.mode': { $ne: 'recurring' },
       endAt: { $lte: now.toISOString() },

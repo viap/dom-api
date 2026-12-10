@@ -14,7 +14,7 @@ import { Role } from '@/roles/enums/roles.enum';
 import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import * as bcrypt from 'bcrypt';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { QueryFilter, Model, Types } from 'mongoose';
 import { AuthUserDto } from '../auth/dto/auth-user.dto';
 import { SocialNetworks } from '../common/enums/social-networks.enum';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -78,7 +78,7 @@ export class UsersService {
           .filter((id): id is string => !!id),
       ),
     ];
-    const filters: Array<FilterQuery<User>> = [];
+    const filters: Array<QueryFilter<User>> = [];
 
     if (validRoles.length > 0) {
       filters.push({ roles: { $in: validRoles } });

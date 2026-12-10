@@ -54,9 +54,16 @@ async function main() {
         // Preserve production keys/options. Explicit fixture-only names avoid the
         // existing Event schema's repeated unnamed partial-index name collision.
         for (const [index, [keys, options]] of schema.indexes().entries()) {
+          const { unique, ...indexOptions } = options;
           await model.collection.createIndex(
             keys as mongoose.mongo.IndexSpecification,
-            { ...options, name: options.name ?? `fixture_index_${index}` },
+            {
+              ...indexOptions,
+              ...(unique !== undefined && {
+                unique: Array.isArray(unique) ? unique[0] : unique,
+              }),
+              name: indexOptions.name ?? `fixture_index_${index}`,
+            },
           );
         }
         console.log(

@@ -6,7 +6,7 @@ describe('application notification route schemas', () => {
   it('defines one unique route per form type and revision constraints', () => {
     expect(applicationNotificationRouteSchema.indexes()).toContainEqual([
       { formType: 1 },
-      { unique: true, background: true },
+      expect.objectContaining({ unique: true }),
     ]);
     expect(applicationNotificationRouteSchema.path('revision').options).toEqual(
       expect.objectContaining({ required: true, min: 1, default: 1 }),
