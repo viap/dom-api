@@ -16,6 +16,12 @@ export function oid(id: string) {
 export function refs(id: string) {
   return [id, oid(id)];
 }
+export function sessionPersonFilter(psychologistId: string, clientId: string) {
+  return {
+    psychologist: { $in: refs(psychologistId) },
+    client: { $in: refs(clientId) },
+  };
+}
 export function conflict(
   code: string,
   targetId?: string,

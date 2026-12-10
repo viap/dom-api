@@ -21,6 +21,7 @@ import {
   oid,
   rawId,
   refs,
+  sessionPersonFilter,
 } from './course-records';
 import {
   isLegacyCourseSchema,
@@ -209,6 +210,9 @@ export class PsychologistsService {
       ?.toObject()
       .clients.find((c) => rawId(c.clientEntryId) === rawId(entryId));
     if (!card) throw new NotFoundException();
+    const user = rawId(card.user?._id);
+    const records = this.records();
+    const person = user && sessionPersonFilter(owner, user);
     let detail;
     try {
       detail = await this.archive().detail({ owner, entryId }, actor);
@@ -225,14 +229,14 @@ export class PsychologistsService {
         acceptancePending: code === 'ACCEPTANCE_PENDING',
         allowedActions:
           code === 'ACCEPTANCE_PENDING' ? ['continueAcceptance'] : [],
+        ...(person && {
+          personSessionCount: await records.sessions.countDocuments(person, {
+            collation: idCollation,
+          }),
+        }),
       };
     }
-    const user = rawId(card.user?._id);
-    const records = this.records();
-    const person = {
-      psychologist: { $in: refs(owner) },
-      client: { $in: refs(user) },
-    };
+    if (!person) throw new NotFoundException();
     const filters: Record<string, unknown>[] = [
       { clientEntryId: { $in: refs(entryId) } },
     ];
@@ -241,7 +245,7 @@ export class PsychologistsService {
         clientEntryId: null,
         therapyRequest: { $in: refs(detail.therapyRequestId) },
       });
-    const [sessions, totals] = await Promise.all([
+    const [sessions, totals, personSessionCount] = await Promise.all([
       records.sessions
         .find(
           { ...person, $or: filters },
@@ -265,11 +269,13 @@ export class PsychologistsService {
           { $group: { _id: null, minutes: { $sum: '$duration' } } },
         ])
         .toArray(),
+      records.sessions.countDocuments(person, { collation: idCollation }),
     ]);
     return {
       ...card,
       ...detail,
       sessions,
+      personSessionCount,
       personHours: (totals[0]?.minutes ?? 0) / 60,
     };
   }

@@ -175,6 +175,184 @@ mongoDescribe('course archive over guarded HTTP', () => {
     commission: { currency: 'gel', value: 25 },
     dateTime: Date.UTC(2025, 1, 2),
   };
+  it('reads the complete pair history without changing either course or stored records', async () => {
+    const active = await addManual();
+    const archived = manual({ status: 'archived' });
+    const otherOwner = newId();
+    const otherClient = newId();
+    await records.users.insertOne({ _id: oid(otherClient), roles: ['user'] });
+    await records.profiles.insertOne({
+      _id: oid(otherOwner),
+      user: oid(other),
+      clients: [manual()],
+    });
+    await records.profiles.updateOne(
+      { _id: oid(owner) },
+      { $push: { clients: archived } },
+    );
+    const session = (offset: number, link: object) => ({
+      ...sessionBody,
+      _id: oid(newId()),
+      psychologist: oid(owner),
+      client: oid(client),
+      dateTime: sessionBody.dateTime + offset,
+      descr: marker,
+      ...link,
+    });
+    const old = Array.from({ length: 7 }, (_, index) =>
+      session(index, {
+        therapyRequest: oid(request),
+        ...(index === 0 && {
+          psychologist: owner.toUpperCase(),
+          client: client.toUpperCase(),
+        }),
+      }),
+    );
+    const activeSession = session(7, { clientEntryId: active });
+    const archivedSession = session(8, {
+      clientEntryId: archived.clientEntryId,
+    });
+    const otherPsychologistSession = session(9, {
+      psychologist: oid(otherOwner),
+    });
+    const expected = [...old, activeSession, archivedSession].reverse();
+    await records.sessions.insertMany([
+      ...expected,
+      otherPsychologistSession,
+      session(10, { client: oid(otherClient) }),
+    ]);
+    const snapshot = () =>
+      Promise.all(
+        [
+          records.sessions,
+          records.profiles,
+          records.requests,
+          records.users,
+        ].map((collection) =>
+          collection.find({}, { raw: true }).sort({ _id: 1 }).toArray(),
+        ),
+      );
+    const before = await snapshot();
+    const path = '/therapy-sessions/psychologist/me/client/' + client;
+    const history = (await call('get', path + '?view=history').expect(200))
+      .body;
+    expect(history).toEqual(
+      expected.map(({ _id, dateTime }) => ({ _id: String(_id), dateTime })),
+    );
+    const previousView = (await call('get', path).expect(200)).body;
+    expect(previousView).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          _id: String(activeSession._id),
+          descr: marker,
+        }),
+      ]),
+    );
+    for (const [entry, status, only] of [
+      [active, 'active', activeSession],
+      [archived.clientEntryId, 'archived', archivedSession],
+    ] as const) {
+      const detail = (await call('get', personal + '/' + entry).expect(200))
+        .body;
+      expect(detail).toMatchObject({
+        status,
+        personSessionCount: 9,
+        sessions: [{ _id: String(only._id), duration: 60 }],
+        personHours: 8,
+        allowedActions: [status === 'active' ? 'archive' : 'restore'],
+      });
+    }
+    for (const { _id } of expected) {
+      const response = await call('get', '/therapy-sessions/' + _id).expect(
+        200,
+      );
+      expect(response.body).toMatchObject({
+        _id: String(_id),
+        psychologist: { _id: owner },
+        client: { _id: client },
+      });
+    }
+    await call('get', '/therapy-sessions/' + old[0]._id, other).expect(403);
+    await call(
+      'get',
+      '/therapy-sessions/' + otherPsychologistSession._id,
+    ).expect(403);
+    await call(
+      'get',
+      '/therapy-sessions/psychologist/' +
+        owner +
+        '/client/' +
+        client +
+        '?view=history',
+      other,
+    ).expect(403);
+    expect(
+      (await call('get', path + '?view=history', other).expect(200)).body,
+    ).toEqual([
+      {
+        _id: String(otherPsychologistSession._id),
+        dateTime: otherPsychologistSession.dateTime,
+      },
+    ]);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('normalizes stored session dates consistently in history and detail', async () => {
+    const { dateTime, ...undatedSession } = {
+      ...sessionBody,
+      psychologist: oid(owner),
+      client: oid(client),
+    };
+    const modern = { _id: oid(newId()), dateTime };
+    const legacy = { _id: oid(newId()), dateTime: new Date(dateTime - 1000) };
+    const epoch = { _id: oid(newId()), dateTime: 0 };
+    const empty = { _id: oid(newId()), dateTime: null };
+    const missing = { _id: oid(newId()) };
+    await records.sessions.insertMany(
+      [missing, empty, epoch, legacy, modern].map((row) => ({
+        ...undatedSession,
+        ...row,
+      })),
+    );
+    const readStoredSessions = () =>
+      records.sessions.find({}, { raw: true }).sort({ _id: 1 }).toArray();
+    const before = await readStoredSessions();
+    const expected = [
+      { _id: String(modern._id), dateTime },
+      { _id: String(legacy._id), dateTime: dateTime - 1000 },
+      { _id: String(epoch._id), dateTime: 0 },
+      { _id: String(empty._id), dateTime: null },
+      { _id: String(missing._id), dateTime: null },
+    ];
+    const pairPath = '/therapy-sessions/psychologist/me/client/' + client;
+    const list = await call('get', pairPath + '?view=history').expect(200);
+    expect(list.body).toEqual(expected);
+
+    for (const row of expected) {
+      const path = '/therapy-sessions/' + row._id + '?view=history';
+      const { status, body } = await call('get', path);
+      expect({ status, body }).toMatchObject({
+        status: 200,
+        body: {
+          ...row,
+          psychologist: { _id: owner },
+          client: { _id: client },
+        },
+      });
+    }
+    const existingDetail = await call(
+      'get',
+      '/therapy-sessions/' + missing._id,
+    ).expect(200);
+    expect(existingDetail.body.dateTime).toEqual(expect.any(Number));
+    await call(
+      'get',
+      '/therapy-sessions/' + legacy._id + '?view=history',
+      other,
+    ).expect(403);
+    expect(await readStoredSessions()).toEqual(before);
+  });
+
   it('preserves frozen-cohort KPI, session money and decoded workbook through offline migration', async () => {
     jest.useFakeTimers({
       now: new Date('2025-03-15T12:00:00Z'),
