@@ -7,6 +7,7 @@ import {
   ParseIntPipe,
   Post,
   Put,
+  Query,
   Request,
   UseGuards,
   UsePipes,
@@ -85,9 +86,9 @@ export class TherapySessionsController {
 
   @Get(':sessionId')
   @IsMyTherapySessions()
-  getById(
-    @Param('sessionId') sessionId: string,
-  ): Promise<TherapySessionDocument> {
+  getById(@Param('sessionId') sessionId: string, @Query('view') view?: string) {
+    if (view === 'history')
+      return this.therapySessionService.getHistorySession(sessionId);
     return this.therapySessionService.getById(sessionId);
   }
 
@@ -125,8 +126,14 @@ export class TherapySessionsController {
   getAllForPsychologistAndClient(
     @Request() request: EnhancedRequest,
     @Param('clientId') clientId: string,
-  ): Promise<Array<TherapySessionDocument>> {
+    @Query('view') view?: string,
+  ) {
     if (request.psychologistContext) {
+      if (view === 'history')
+        return this.therapySessionService.getHistoryForPsychologistAndClient(
+          request.psychologistContext.id,
+          clientId,
+        );
       return this.therapySessionService.getAllForPsychologistAndClient(
         request.psychologistContext.id,
         clientId,
