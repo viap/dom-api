@@ -20,12 +20,14 @@ import { NotificationsModule } from '@/notifications/notifications.module';
 import { TherapyRequestClassifierService } from './therapy-request-classifier.service';
 import { TherapyRequestAnalyticsController } from './therapy-request-analytics.controller';
 import { TherapyRequestAnalyticsService } from './therapy-request-analytics.service';
+import { ApplicationHandoffModule } from '@/applications/application-handoff.module';
 
 @Module({
   imports: [
     UsersModule,
     PsychologistsModule,
     NotificationsModule,
+    ApplicationHandoffModule,
     MongooseModule.forFeature([
       {
         name: TherapyRequest.name,

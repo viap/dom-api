@@ -5,6 +5,8 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { ApplicationsController } from '@/applications/applications.controller';
 import { ApplicationsService } from '@/applications/applications.service';
+import { Application } from '@/applications/schemas/application.schema';
+import { ApplicationAssignmentDelivery } from '@/applications/schemas/application-assignment-delivery.schema';
 import { Booking } from '../src/booking-system/bookings/schemas/booking.schema';
 import { Company } from '../src/booking-system/companies/schemas/company.schema';
 import { Room } from '../src/booking-system/rooms/schemas/room.schema';
@@ -31,6 +33,8 @@ const EDITOR_ACCOUNTANT = id(8);
 const P1 = id(11);
 const P2 = id(12);
 const REQUEST_OF_P2 = id(21);
+const LINKED_REQUEST_OF_P2 = id(22);
+const SOURCE_APPLICATION = id(23);
 
 const users: Record<string, { _id: string; roles: string[] }> = {
   [ADMIN]: { _id: ADMIN, roles: ['user', 'admin'] },
@@ -77,14 +81,26 @@ function model(handlers: Record<string, (...args: any[]) => unknown> = {}) {
           return {
             db: {
               collection: (name: string) => ({
-                findOne: async () =>
-                  name === 'therapyrequests'
-                    ? { _id: REQUEST_OF_P2, psychologist: P2, accepted: false }
-                    : name === 'psychologists'
-                    ? { _id: P2, user: P2_USER }
-                    : name === 'users'
-                    ? { _id: P2_USER }
-                    : null,
+                find: () => ({ toArray: async () => [] }),
+                findOne: async (filter?: Record<string, unknown>) => {
+                  if (name === 'therapyrequests') {
+                    if (String(filter?._id) === LINKED_REQUEST_OF_P2) {
+                      return {
+                        _id: LINKED_REQUEST_OF_P2,
+                        psychologist: P2,
+                        accepted: false,
+                        sourceApplicationId: SOURCE_APPLICATION,
+                        websiteHandoff: { state: 'awaiting', revision: 1 },
+                      };
+                    }
+                    return filter?.sourceApplicationId
+                      ? null
+                      : { _id: REQUEST_OF_P2, psychologist: P2, accepted: false };
+                  }
+                  if (name === 'psychologists') return { _id: P2, user: P2_USER };
+                  if (name === 'users') return { _id: P2_USER };
+                  return null;
+                },
                 aggregate: () => ({ toArray: async () => [] }),
               }),
             },
@@ -108,7 +124,18 @@ describe('Access rules (e2e)', () => {
       providers: [
         {
           provide: ApplicationsService,
-          useValue: { countInbox: () => Promise.resolve(126) },
+          useValue: {
+            countInbox: () => Promise.resolve(126),
+            coordinatorCandidates: () =>
+              Promise.resolve([
+                {
+                  id: P1_USER,
+                  name: 'Synthetic candidate',
+                  roles: ['psychologist'],
+                  telegramLinked: false,
+                },
+              ]),
+          },
         },
       ],
     });
@@ -138,6 +165,8 @@ describe('Access rules (e2e)', () => {
         }),
       ],
       [TherapySession.name, model()],
+      [Application.name, model()],
+      [ApplicationAssignmentDelivery.name, model()],
       [Notification.name, model()],
       [Booking.name, model()],
       [Company.name, model()],
@@ -159,6 +188,26 @@ describe('Access rules (e2e)', () => {
   afterAll(async () => {
     await app.close();
   });
+
+  it.each([
+    [ADMIN, 200],
+    [EDITOR, 200],
+    [P1_USER, 403],
+    [ACCOUNTANT, 403],
+  ] as const)(
+    'keeps the coordinator directory administrative for %s',
+    async (userId, status) => {
+      await request(app.getHttpServer())
+        .get('/applications/coordinator-candidates')
+        .set('Authorization', `Bearer ${tokenFor(userId)}`)
+        .expect(status);
+    },
+  );
+
+  it('requires authentication for administrative candidates', () =>
+    request(app.getHttpServer())
+      .get('/applications/coordinator-candidates')
+      .expect(401));
 
   it.each([ADMIN, EDITOR, EDITOR_ACCOUNTANT])(
     'routes inbox-count to the static handler for %s',
@@ -185,6 +234,45 @@ describe('Access rules (e2e)', () => {
       .get('/applications/inbox-count')
       .expect(401);
   });
+
+  it.each([ADMIN, EDITOR, P2_USER])(
+    'denies linked reads and mutations for a web session (%s)',
+    async (userId) => {
+      const api = request(app.getHttpServer());
+      const url = `/therapy-requests/linked/${LINKED_REQUEST_OF_P2}`;
+      const authorization = `Bearer ${tokenFor(userId)}`;
+      await api
+        .get(url)
+        .set('Authorization', authorization)
+        .query({ owner: P2, revision: 1 })
+        .expect(403);
+      await api
+        .post(url)
+        .set('Authorization', authorization)
+        .send({ owner: P2, revision: 1, action: 'accept' })
+        .expect(403);
+    },
+  );
+
+  const genericRequestPath = `/therapy-requests/${LINKED_REQUEST_OF_P2}`;
+  const expectedVersion = '0'.repeat(64);
+  it.each([
+    ['post', '/accept', {}, 'handoff_selection_required'],
+    ['post', '/reject', {}, 'handoff_selection_required'],
+    ['put', '', { psychologist: P1 }, 'use_website_handoff'],
+    ['post', '/archive', { expectedVersion }, 'use_website_handoff'],
+    ['post', '/restore', { expectedVersion }, 'use_website_handoff'],
+  ] as const)(
+    'rejects generic %s %s on a linked request',
+    async (method, path, body, code) => {
+      const api = request(app.getHttpServer());
+      const response = await api[method](genericRequestPath + path)
+        .set('Authorization', `Bearer ${tokenFor(ADMIN)}`)
+        .send(body)
+        .expect(409);
+      expect(response.body).toMatchObject({ code });
+    },
+  );
 
   const contactsUpdate = {
     contacts: [{ network: 'telegram', id: '999', username: 'taker' }],

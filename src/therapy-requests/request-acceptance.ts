@@ -61,6 +61,7 @@ export class RequestAcceptance {
     // A contact-only match could refer to another person's account. Staff can
     // correct the request's user before confirming a course for that account.
     if (
+      !request.sourceApplicationId &&
       username &&
       (await this.records.users.findOne(
         {
@@ -156,11 +157,18 @@ export class RequestAcceptance {
     id: string,
     actorOwner?: string,
     choice?: AcceptTherapyRequestDto,
+    handoffRevision?: number,
   ): Promise<boolean> {
     if (!rawId(id)) throw new NotFoundException();
     for (;;) {
       const request = await this.records.requests.findOne({ _id: oid(id) });
       if (!request) throw new NotFoundException();
+      if (
+        request.sourceApplicationId &&
+        (handoffRevision === undefined ||
+          request.websiteHandoff?.revision !== handoffRevision)
+      )
+        conflict('handoff_changed', id);
       if (actorOwner && rawId(request.psychologist) !== actorOwner)
         throw new ForbiddenException();
       if (request.accepted != null && typeof request.accepted !== 'boolean')
@@ -232,6 +240,9 @@ export class RequestAcceptance {
           clientEntryId: null,
           status: { $ne: 'archived' },
           courseRevision: request.courseRevision ?? null,
+          ...(handoffRevision !== undefined
+            ? { 'websiteHandoff.revision': handoffRevision }
+            : {}),
         },
         {
           $set: {
