@@ -25,6 +25,8 @@ import { createPublicApplicationSchema } from './schemas/joi.create-public-appli
 import { updateApplicationSchema } from './schemas/joi.update-application.schema';
 import { ApplicationQueryParams } from './types/query-params.interface';
 import { ApiClient } from '@/api-clients/decorators/api-client.decorator';
+import { GetUserContext } from '@/common/user-context/user-context.decorator';
+import { UserContext } from '@/common/user-context/user-context.interface';
 
 @Controller('applications')
 export class ApplicationsController {
@@ -69,10 +71,35 @@ export class ApplicationsController {
     return { count: await this.applicationsService.countInbox() };
   }
 
+  @Get('coordinator-candidates')
+  @Roles(Role.Admin, Role.Editor)
+  coordinatorCandidates() {
+    return this.applicationsService.coordinatorCandidates();
+  }
+
+  @Get('coordinator-labels')
+  @Roles(Role.Admin, Role.Editor)
+  coordinatorLabels() {
+    return this.applicationsService.coordinatorLabels();
+  }
+
+  @Get('psychologist-candidates')
+  @Roles(Role.Admin, Role.Editor)
+  psychologistCandidates() {
+    return this.applicationsService.psychologistCandidates();
+  }
+
   @Get(':id')
   @Roles(Role.Admin, Role.Editor)
   findOne(@Param('id') id: string) {
     return this.applicationsService.findOne(id);
+  }
+
+  @Get(':id/handoff-summary')
+  @Roles(Role.Admin, Role.Editor)
+  @Header('Cache-Control', 'private, no-store')
+  handoffSummary(@Param('id') id: string) {
+    return this.applicationsService.handoffSummary(id);
   }
 
   @Patch(':id')
@@ -81,7 +108,12 @@ export class ApplicationsController {
     @Param('id') id: string,
     @Body(new JoiValidationPipe(updateApplicationSchema))
     updateApplicationDto: UpdateApplicationDto,
+    @GetUserContext() actor: UserContext,
   ) {
-    return this.applicationsService.update(id, updateApplicationDto);
+    return this.applicationsService.update(
+      id,
+      updateApplicationDto,
+      actor.userId,
+    );
   }
 }

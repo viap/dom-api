@@ -23,101 +23,115 @@ const specialistRequestPayloadSchema = Joi.object({
   message: optionalMessageSchema,
 }).required();
 
+const legacyPayloadOptions = [
+  {
+    is: ApplicationFormType.Partnership,
+    then: Joi.object({
+      organizationName: Joi.string().trim().min(1).max(150).required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.ProgramEnrollment,
+    then: Joi.object({
+      programId: joiObjectId.required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.EventRegistration,
+    then: Joi.object({
+      eventId: joiObjectId.required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.CorporateTraining,
+    then: Joi.object({
+      companyName: Joi.string().trim().min(1).max(150).required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.SpecialistRequest,
+    then: legacySpecialistRequestPayloadSchema,
+  },
+  {
+    is: ApplicationFormType.General,
+    then: Joi.object({
+      message: requiredMessageSchema,
+    }).required(),
+  },
+];
+
+const currentPayloadOptions = [
+  {
+    is: ApplicationFormType.Partnership,
+    then: Joi.object({
+      organizationName: Joi.string().trim().min(1).max(150).optional(),
+      message: requiredMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.ProgramEnrollment,
+    then: Joi.object({
+      programId: joiObjectId.required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.EventRegistration,
+    then: Joi.object({
+      eventId: joiObjectId.required(),
+      message: optionalMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.CorporateTraining,
+    then: Joi.object({
+      companyName: Joi.string().trim().min(1).max(150).required(),
+      message: requiredMessageSchema,
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.SpecialistRequest,
+    then: specialistRequestPayloadSchema,
+  },
+  {
+    is: ApplicationFormType.Supervision,
+    then: Joi.object({
+      requestText: Joi.string().trim().min(1).max(1000).required(),
+      professionalRole: Joi.string().trim().min(1).max(150).optional(),
+      formatPreference: Joi.string()
+        .valid('individual', 'group', 'no_preference')
+        .optional(),
+    }).required(),
+  },
+  {
+    is: ApplicationFormType.General,
+    then: Joi.object({
+      message: requiredMessageSchema,
+    }).required(),
+  },
+];
+
+export function editableApplicationFields(
+  formType: ApplicationFormType,
+  version?: number,
+) {
+  const options =
+    version === 2 || version === 3
+      ? currentPayloadOptions
+      : legacyPayloadOptions;
+  return options.find(({ is }) => is === formType)?.then;
+}
+
 const legacyPayloadSchema = Joi.when('formType', {
-  switch: [
-    {
-      is: ApplicationFormType.Partnership,
-      then: Joi.object({
-        organizationName: Joi.string().trim().min(1).max(150).required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.ProgramEnrollment,
-      then: Joi.object({
-        programId: joiObjectId.required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.EventRegistration,
-      then: Joi.object({
-        eventId: joiObjectId.required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.CorporateTraining,
-      then: Joi.object({
-        companyName: Joi.string().trim().min(1).max(150).required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.SpecialistRequest,
-      then: legacySpecialistRequestPayloadSchema,
-    },
-    {
-      is: ApplicationFormType.General,
-      then: Joi.object({
-        message: requiredMessageSchema,
-      }).required(),
-    },
-  ],
+  switch: legacyPayloadOptions,
   otherwise: Joi.object().default({}),
 });
-
 const v2PayloadSchema = Joi.when('formType', {
-  switch: [
-    {
-      is: ApplicationFormType.Partnership,
-      then: Joi.object({
-        organizationName: Joi.string().trim().min(1).max(150).optional(),
-        message: requiredMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.ProgramEnrollment,
-      then: Joi.object({
-        programId: joiObjectId.required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.EventRegistration,
-      then: Joi.object({
-        eventId: joiObjectId.required(),
-        message: optionalMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.CorporateTraining,
-      then: Joi.object({
-        companyName: Joi.string().trim().min(1).max(150).required(),
-        message: requiredMessageSchema,
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.SpecialistRequest,
-      then: specialistRequestPayloadSchema,
-    },
-    {
-      is: ApplicationFormType.Supervision,
-      then: Joi.object({
-        requestText: Joi.string().trim().min(1).max(1000).required(),
-        professionalRole: Joi.string().trim().min(1).max(150).optional(),
-        formatPreference: Joi.string()
-          .valid('individual', 'group', 'no_preference')
-          .optional(),
-      }).required(),
-    },
-    {
-      is: ApplicationFormType.General,
-      then: Joi.object({
-        message: requiredMessageSchema,
-      }).required(),
-    },
-  ],
+  switch: currentPayloadOptions,
   otherwise: Joi.object().default({}),
 });
 

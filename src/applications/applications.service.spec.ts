@@ -28,6 +28,9 @@ import { ApplicationContextResolver } from './application-context-resolver.servi
 import { Types } from 'mongoose';
 import { ApplicationNotificationRoutesService } from './notification-routing/application-notification-routes.service';
 
+import { ApplicationHandoffService } from './application-handoff.service';
+import { ApplicationEditorOperation } from './schemas/application-editor-operation.schema';
+
 describe('ApplicationsService', () => {
   let service: ApplicationsService;
 
@@ -55,7 +58,7 @@ describe('ApplicationsService', () => {
       find: jest.fn(),
       countDocuments: jest.fn(),
       findById: jest.fn(),
-      findByIdAndUpdate: jest.fn(),
+      findOneAndUpdate: jest.fn(),
     },
   );
 
@@ -90,7 +93,13 @@ describe('ApplicationsService', () => {
       findTarget: mockEventsService.assertRegistrationAvailable,
     },
   ];
+  const mockHandoffs = {
+    enabled: false,
+    planSave: jest.fn().mockResolvedValue({}),
+    summarize: jest.fn(),
+  };
   const mockUsersService = {
+    getByRolesOrIds: jest.fn().mockResolvedValue([]),
     getById: jest.fn(),
     getAllByRole: jest.fn().mockResolvedValue([{ _id: 'admin-1' }]),
   };
@@ -128,6 +137,8 @@ describe('ApplicationsService', () => {
           Boolean(username) ||
           configService.get('APPLICATION_MESSAGING_ENABLED') === 'true',
       } as any,
+      {} as any,
+      mockHandoffs as any,
     );
 
   const createServiceWithMessaging = (enabled: boolean) =>
@@ -199,11 +210,12 @@ describe('ApplicationsService', () => {
 
   beforeEach(async () => {
     jest.restoreAllMocks();
+    mockHandoffs.planSave.mockResolvedValue({});
     mockApplicationModel.mockReset().mockImplementation(() => mockInstance);
     mockApplicationModel.find.mockReset();
     mockApplicationModel.countDocuments.mockReset();
     mockApplicationModel.findById.mockReset();
-    mockApplicationModel.findByIdAndUpdate.mockReset();
+    mockApplicationModel.findOneAndUpdate.mockReset();
     mockDomainsService.getActiveById.mockReset();
     mockDomainsService.getActiveByCode.mockReset();
     mockProgramsService.findOne.mockReset();
@@ -234,6 +246,11 @@ describe('ApplicationsService', () => {
       providers: [
         ApplicationContextResolver,
         ApplicationsService,
+        {
+          provide: getModelToken(ApplicationEditorOperation.name),
+          useValue: {},
+        },
+        { provide: ApplicationHandoffService, useValue: mockHandoffs },
         {
           provide: getModelToken(Application.name),
           useValue: mockApplicationModel,
@@ -1179,7 +1196,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(generalApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue({
         ...generalApplication,
@@ -1195,9 +1212,15 @@ describe('ApplicationsService', () => {
     expect(mockDomainsService.getActiveById).toHaveBeenCalledWith(
       '507f1f77bcf86cd799439099',
     );
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: '507f1f77bcf86cd799439099',
         }),
@@ -1216,7 +1239,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(mockApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(mockApplication),
     });
@@ -1229,9 +1252,15 @@ describe('ApplicationsService', () => {
     expect(
       mockEventsService.assertRegistrationAvailable,
     ).not.toHaveBeenCalled();
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.not.objectContaining({
           domainId: expect.anything(),
           source: expect.anything(),
@@ -1246,7 +1275,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(mockApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(mockApplication),
     });
@@ -1260,7 +1289,7 @@ describe('ApplicationsService', () => {
     expect(mockDomainsService.getActiveById).not.toHaveBeenCalledWith(
       undefined,
     );
-    const updateArg = mockApplicationModel.findByIdAndUpdate.mock.calls[0][1];
+    const updateArg = mockApplicationModel.findOneAndUpdate.mock.calls[0][1];
     expect(
       Object.prototype.hasOwnProperty.call(updateArg.$set, 'domainId'),
     ).toBe(false);
@@ -1277,7 +1306,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyWithoutDomain),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyWithoutDomain),
     });
@@ -1292,9 +1321,15 @@ describe('ApplicationsService', () => {
       mockEventsService.assertRegistrationAvailable,
     ).not.toHaveBeenCalled();
     expect(mockPeopleService.findOne).not.toHaveBeenCalled();
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.not.objectContaining({
           domainId: expect.anything(),
         }),
@@ -1322,10 +1357,12 @@ describe('ApplicationsService', () => {
         service.update(mockApplication._id, {
           payload: { message: 'Updated message' },
         }),
-      ).rejects.toThrow(`Referenced ${entityType} not found`);
+      ).rejects.toMatchObject({
+        response: { code: 'invalid_payload_field', field: targetKey },
+      });
 
       expect(findTarget).not.toHaveBeenCalled();
-      expect(mockApplicationModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockApplicationModel.findOneAndUpdate).not.toHaveBeenCalled();
     },
   );
 
@@ -1342,7 +1379,7 @@ describe('ApplicationsService', () => {
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(legacyApplication),
       });
-      mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+      mockApplicationModel.findOneAndUpdate.mockReturnValue({
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(legacyApplication),
       });
@@ -1353,9 +1390,15 @@ describe('ApplicationsService', () => {
       });
 
       expect(findTarget).not.toHaveBeenCalled();
-      expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-        mockApplication._id,
+      expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
         {
+          _id: mockApplication._id,
+          editRevision: null,
+          activeSave: null,
+          reservation: null,
+        },
+        {
+          $inc: { editRevision: 1 },
           $set: expect.objectContaining({ payload: replacementPayload }),
         },
         { new: true },
@@ -1377,7 +1420,7 @@ describe('ApplicationsService', () => {
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(existingApplication),
       });
-      mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+      mockApplicationModel.findOneAndUpdate.mockReturnValue({
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(existingApplication),
       });
@@ -1391,9 +1434,15 @@ describe('ApplicationsService', () => {
       });
 
       expect(findTarget).not.toHaveBeenCalled();
-      expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-        mockApplication._id,
+      expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
         {
+          _id: mockApplication._id,
+          editRevision: null,
+          activeSave: null,
+          reservation: null,
+        },
+        {
+          $inc: { editRevision: 1 },
           $set: expect.objectContaining({ payload: replacementPayload }),
         },
         { new: true },
@@ -1426,7 +1475,7 @@ describe('ApplicationsService', () => {
         domainId: nextDomainId,
         title: `Moved ${entityType}`,
       });
-      mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+      mockApplicationModel.findOneAndUpdate.mockReturnValue({
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(existingApplication),
       });
@@ -1439,9 +1488,15 @@ describe('ApplicationsService', () => {
       expect(mockDomainsService.getActiveById).toHaveBeenCalledWith(
         nextDomainId,
       );
-      expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-        mockApplication._id,
+      expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
         {
+          _id: mockApplication._id,
+          editRevision: null,
+          activeSave: null,
+          reservation: null,
+        },
+        {
+          $inc: { editRevision: 1 },
           $set: expect.objectContaining({
             domainId: nextDomainId,
             payload: { [targetKey]: nextTargetId },
@@ -1481,7 +1536,7 @@ describe('ApplicationsService', () => {
         domainId: repairedDomainId,
         title: `Repaired ${entityType}`,
       });
-      mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+      mockApplicationModel.findOneAndUpdate.mockReturnValue({
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(existingApplication),
       });
@@ -1490,9 +1545,15 @@ describe('ApplicationsService', () => {
         domainId: repairedDomainId,
       });
 
-      expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-        mockApplication._id,
+      expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
         {
+          _id: mockApplication._id,
+          editRevision: null,
+          activeSave: null,
+          reservation: null,
+        },
+        {
+          $inc: { editRevision: 1 },
           $set: expect.objectContaining({
             domainId: repairedDomainId,
             source: {
@@ -1528,7 +1589,7 @@ describe('ApplicationsService', () => {
         domainId: nextDomainId,
         title: `Moved ${entityType}`,
       });
-      mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+      mockApplicationModel.findOneAndUpdate.mockReturnValue({
         lean: jest.fn().mockReturnThis(),
         exec: jest.fn().mockResolvedValue(existingApplication),
       });
@@ -1538,9 +1599,15 @@ describe('ApplicationsService', () => {
         payload: { [targetKey]: nextTargetId },
       });
 
-      expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-        mockApplication._id,
+      expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
         {
+          _id: mockApplication._id,
+          editRevision: null,
+          activeSave: null,
+          reservation: null,
+        },
+        {
+          $inc: { editRevision: 1 },
           $set: expect.objectContaining({
             domainId: nextDomainId,
             payload: { [targetKey]: nextTargetId },
@@ -1580,7 +1647,7 @@ describe('ApplicationsService', () => {
         }),
       ).rejects.toThrow('source conflicts');
 
-      expect(mockApplicationModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockApplicationModel.findOneAndUpdate).not.toHaveBeenCalled();
     },
   );
 
@@ -1612,7 +1679,7 @@ describe('ApplicationsService', () => {
         }),
       ).rejects.toThrow('domainId conflicts');
 
-      expect(mockApplicationModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockApplicationModel.findOneAndUpdate).not.toHaveBeenCalled();
     },
   );
 
@@ -1630,7 +1697,7 @@ describe('ApplicationsService', () => {
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
     mockPeopleService.findOne.mockResolvedValue({ _id: nextPersonId });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
@@ -1643,9 +1710,15 @@ describe('ApplicationsService', () => {
     expect(mockDomainsService.getActiveById).toHaveBeenCalledWith(
       mockApplication.domainId,
     );
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: { personId: nextPersonId },
@@ -1674,16 +1747,22 @@ describe('ApplicationsService', () => {
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
     mockPeopleService.findOne.mockResolvedValue({ _id: personId });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
 
     await service.update(mockApplication._id, { domainId: nextDomainId });
 
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: nextDomainId,
           source: {
@@ -1713,16 +1792,22 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
 
     await service.update(mockApplication._id, { payload: {} });
 
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: {},
@@ -1745,16 +1830,22 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
 
     await service.update(mockApplication._id, { payload: {} });
 
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: {},
@@ -1779,7 +1870,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
@@ -1793,9 +1884,15 @@ describe('ApplicationsService', () => {
       mockEventsService.assertRegistrationAvailable,
     ).not.toHaveBeenCalled();
     expect(mockDomainsService.getActiveById).not.toHaveBeenCalled();
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: domainId.toString(),
           payload: { eventId: eventId.toString() },
@@ -1821,7 +1918,7 @@ describe('ApplicationsService', () => {
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
     mockPartnersService.exists.mockResolvedValue(true);
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(existingApplication),
     });
@@ -1834,9 +1931,15 @@ describe('ApplicationsService', () => {
     expect(mockDomainsService.getActiveById).toHaveBeenCalledWith(
       mockApplication.domainId,
     );
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           source: { entityType: 'partner', entityId: nextPartnerId },
@@ -1858,7 +1961,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyProgramApplication),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyProgramApplication),
     });
@@ -1868,9 +1971,15 @@ describe('ApplicationsService', () => {
     });
 
     expect(mockProgramsService.findOne).not.toHaveBeenCalled();
-    expect(mockApplicationModel.findByIdAndUpdate).toHaveBeenCalledWith(
-      mockApplication._id,
+    expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
       {
+        _id: mockApplication._id,
+        editRevision: null,
+        activeSave: null,
+        reservation: null,
+      },
+      {
+        $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           source: { utm: { source: 'admin' } },
         }),
@@ -1897,7 +2006,7 @@ describe('ApplicationsService', () => {
     expect(mockEventsService.assertRegistrationAvailable).toHaveBeenCalledTimes(
       1,
     );
-    expect(mockApplicationModel.findByIdAndUpdate).not.toHaveBeenCalled();
+    expect(mockApplicationModel.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
   it('should propagate not found error when mapped active domain is missing', async () => {
@@ -1924,7 +2033,7 @@ describe('ApplicationsService', () => {
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyWithoutDomain),
     });
-    mockApplicationModel.findByIdAndUpdate.mockReturnValue({
+    mockApplicationModel.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue(legacyWithoutDomain),
     });
@@ -1933,7 +2042,7 @@ describe('ApplicationsService', () => {
       service.update(mockApplication._id, {
         status: 'in_review' as any,
       }),
-    ).resolves.toBe(legacyWithoutDomain);
+    ).resolves.toMatchObject(legacyWithoutDomain);
     expect(mockDomainsService.getActiveByCode).not.toHaveBeenCalled();
   });
 

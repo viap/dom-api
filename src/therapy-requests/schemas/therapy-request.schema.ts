@@ -5,6 +5,7 @@ import { Contact, contactSchema } from '@/common/schemas/contact.schema';
 import { UserDocument } from '@/users/schemas/user.schema';
 import { idCollation } from '@/psychologists/course-records';
 import { isLegacyCourseSchema } from '@/psychologists/course-runtime';
+import type { HandoffSnapshot } from '@/applications/types/application-handoff';
 import {
   TherapyRequestCategory,
   TherapyRequestClientGender,
@@ -24,12 +25,30 @@ export class TherapyRequest {
   @Prop() transitionedAt?: Date;
   @Prop({ type: Array, select: false, default: undefined }) history?: unknown[];
   @Prop({ type: Object, select: false }) lastTransition?: object;
+  @Prop({ type: mongoose.Schema.Types.ObjectId, select: false })
+  sourceApplicationId?: mongoose.Types.ObjectId;
+  @Prop({ type: Object, select: false }) handoffSnapshot?: HandoffSnapshot;
+  @Prop({ type: Object, select: false }) websiteHandoff?: {
+    revision: number;
+    state: string;
+  };
+  @Prop({ type: Array, select: false, default: undefined })
+  handoffHistory?: unknown[];
+  @Prop({ type: Object, select: false }) legacyHandoffAcceptance?: Record<
+    string,
+    unknown
+  >;
 
   @Prop({ required: true })
   name: string;
 
-  @Prop({ required: true, default: '' })
-  descr: string;
+  @Prop({
+    required(this: TherapyRequest) {
+      return !this.sourceApplicationId;
+    },
+    default: '',
+  })
+  descr?: string;
 
   @Prop({ type: mongoose.Schema.Types.ObjectId, ref: 'Psychologist' })
   psychologist: PsychologistDocument;
@@ -82,6 +101,16 @@ schemaTherapyRequest.index({ accepted: 1, createdAt: 1 });
 schemaTherapyRequest.index({ createdAt: 1 });
 schemaTherapyRequest.index({ clientGender: 1, createdAt: 1 });
 schemaTherapyRequest.index({ requestCategory: 1, createdAt: 1 });
+
+export const sourceApplicationIndexName = 'source_application_unique';
+schemaTherapyRequest.index(
+  { sourceApplicationId: 1 },
+  {
+    name: sourceApplicationIndexName,
+    unique: true,
+    partialFilterExpression: { sourceApplicationId: { $type: 'objectId' } },
+  },
+);
 
 if (!isLegacyCourseSchema()) {
   schemaTherapyRequest.index(

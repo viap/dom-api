@@ -82,6 +82,42 @@ describe('TherapyRequestsGuard', () => {
     },
   );
 
+  describe('linked request routes', () => {
+    beforeEach(() => {
+      jest.replaceProperty(process, 'env', {
+        ...process.env,
+        BOT_CLIENT_NAME: 'test-bot',
+      });
+      psychologistsService.getProfileByUserId.mockResolvedValue({
+        _id: P1,
+      } as any);
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each<[Role[], string, boolean]>([
+      [[Role.Psychologist], 'test-bot', true],
+      [[Role.Editor, Role.Psychologist], 'test-bot', true],
+      [[Role.Psychologist], 'test-web', false],
+      [[Role.Admin, Role.Psychologist], 'test-web', false],
+      [[Role.Editor, Role.Psychologist], 'test-web', false],
+      [[Role.Admin], 'test-bot', false],
+    ])(
+      'checks linked route access for roles %j on %s',
+      async (roles, clientName, allowed) => {
+        const request = {
+          userContext: { userId: 'user-id', roles, clientName },
+          params: { linkedRequestId: 'linked-request' },
+        };
+        await expect(
+          guard.canActivate({
+            switchToHttp: () => ({ getRequest: () => request }),
+          } as unknown as ExecutionContext),
+        ).resolves.toBe(allowed);
+      },
+    );
+  });
+
   it('denies users without a psychologist profile', async () => {
     psychologistsService.getProfileByUserId.mockResolvedValue(null);
     await expect(run([Role.User], {})).resolves.toBe(false);

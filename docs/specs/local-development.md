@@ -38,6 +38,7 @@ Notes:
 - `PUBLIC_WEB_URL` is required and must contain only a Telegram-compatible site HTTP(S) origin. It supplies the linked site address and administrator application deep link. The synthetic local example uses numeric loopback. Production uses `https://psydom.org`.
 - `TELEGRAM_BOT_USERNAME` must match the username returned by Telegram for the `TOKEN` configured in `/Users/mr.blood/Projects/DOM/dom-bot/config/.env`, without the leading `@`. The API uses it to build public application-link deep links.
 - `APPLICATION_MESSAGING_ENABLED` defaults to `false`. Set it to `true` only when testing the Stage 5 application-scoped bot queue and exact-reply flow with the matching `dom-bot`; keep it off until real Telegram acceptance is complete.
+- `APPLICATION_ASSIGNMENTS_ENABLED` defaults to `false`. Set it to `true` when testing coordinator changes and website handoff with the assignment indexes and matching Bot and Web. The production workflow writes the identically named GitHub environment variable into `config/.env`.
 - For a same-machine Telegram Desktop check, add `http://127.0.0.1:3006` to `CORS_ORIGINS` and sign in on that origin.
 - `CORS_ORIGINS` values must not include paths (e.g. `/ru/login`) or trailing slashes. A trailing slash on `PUBLIC_WEB_URL` is accepted and normalized.
 - Multi-origin example: `CORS_ORIGINS=http://localhost:3000-3999,https://dom.example.com`

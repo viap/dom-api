@@ -44,6 +44,11 @@ import { CreateTherapyRequestDto } from './dto/create-therapy-request.dto';
 import { UpdateTherapyRequestAnalyticsDto } from './dto/update-therapy-request-analytics.dto';
 import { UpdateTherapyRequestDto } from './dto/update-therapy-request.dto';
 import {
+  ApplicationHandoffService,
+  LinkedRequestSelection,
+} from '@/applications/application-handoff.service';
+import { canManageApplication } from '@/applications/application-editor';
+import {
   TherapyRequestCategory,
   TherapyRequestAnalyticsField,
   TherapyRequestClientGender,
@@ -87,6 +92,7 @@ export class TherapyRequestsService {
     private userService: UsersService,
     private notificationService: NotificationsService,
     private classifierService: TherapyRequestClassifierService,
+    private readonly handoffs: ApplicationHandoffService,
   ) {}
 
   archive() {
@@ -94,7 +100,21 @@ export class TherapyRequestsService {
     return new CourseArchive(new CourseRecords(this.therapyRequestModel.db.db));
   }
 
-  async detail(id: string, actor: CourseActor) {
+  async detail(id: string, actor: CourseActor & { clientName?: string }) {
+    const linked = await this.handoffs.linkedRequest(id);
+    if (linked) {
+      if (
+        (actor.clientName &&
+          actor.clientName === process.env.BOT_CLIENT_NAME) ||
+        !canManageApplication(actor.roles)
+      ) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'handoff_selection_required',
+        });
+      }
+      await this.handoffs.visibleLinked(linked, actor);
+    }
     const doc = await this.getById(id);
     if (isLegacyCourseSchema()) return doc;
     if (!doc) throw new NotFoundException();
@@ -134,8 +154,109 @@ export class TherapyRequestsService {
     }
   }
 
-  async list(
+  async linkedDetail(
+    id: string,
     actor: CourseActor,
+    selection: LinkedRequestSelection,
+  ) {
+    const request = await this.handoffs.linkedRequest(id);
+    if (!request) throw new NotFoundException();
+    const application = await this.handoffs.visibleLinked(
+      request,
+      actor,
+      selection,
+    );
+    if (!(await this.handoffs.eligiblePsychologist(selection.owner)))
+      throw new ForbiddenException();
+    const requestId = String(request._id);
+    const accepted =
+      !!request.accepted && application.handoff.state === 'accepted';
+    const pending =
+      !accepted &&
+      (request.acceptancePending || application.reservation?.kind === 'accept');
+    const status =
+      request.status === 'archived'
+        ? 'archived'
+        : accepted
+        ? 'accepted'
+        : 'pending';
+    const entryId = rawId(request.clientEntryId);
+    const course =
+      accepted && !isLegacyCourseSchema()
+        ? await this.archive().detail({ requestId }, actor)
+        : pending
+        ? {
+            status,
+            caseCode: 'ACCEPTANCE_PENDING',
+            allowedActions: ['continueAcceptance'],
+            acceptancePending: true,
+          }
+        : {
+            status,
+            allowedActions: [],
+            psychologistId: selection.owner,
+            therapyRequestId: requestId,
+            clientEntryId: entryId,
+            expectedVersion: courseVersion(
+              accepted ? 'pair' : 'pending',
+              selection.owner,
+              requestId,
+              entryId,
+              request.courseRevision,
+            ),
+          };
+    return {
+      ...course,
+      _id: String(request._id),
+      name: request.name,
+      createdAt: request.createdAt,
+      updatedAt: request.updatedAt,
+      descr: request.handoffSnapshot.description,
+      contacts: [],
+      directContact: request.handoffSnapshot.contact,
+      ...(request.handoffSnapshot.secondaryContact && {
+        secondaryContact: request.handoffSnapshot.secondaryContact,
+      }),
+      specialization: request.handoffSnapshot.specialization,
+      consultationFormat: request.handoffSnapshot.consultationFormat,
+      accepted,
+      handoffSelection: selection,
+    };
+  }
+
+  async linkedMutation(
+    id: string,
+    actor: CourseActor,
+    command: LinkedRequestSelection & {
+      action: 'accept' | 'decline' | 'redirect';
+      target?: string;
+      choice?: AcceptTherapyRequestDto;
+    },
+  ) {
+    const request = await this.handoffs.linkedRequest(id);
+    if (!request) throw new NotFoundException();
+    return this.handoffs.mutateLinked(
+      request,
+      actor,
+      command.action,
+      command,
+      command.target,
+      command.choice,
+    );
+  }
+
+  async assertCourseHandoffTransition(id: string) {
+    const request = await this.handoffs.linkedRequest(id);
+    if (
+      request &&
+      (!request.accepted || request.websiteHandoff?.state !== 'accepted')
+    ) {
+      throw new ConflictException({ code: 'use_website_handoff' });
+    }
+  }
+
+  async list(
+    actor: CourseActor & { clientName?: string },
     archived: boolean,
     filters: TherapyRequestFilters,
     owner?: string,
@@ -146,10 +267,79 @@ export class TherapyRequestsService {
     const params = legacy
       ? filters
       : { ...filters, status: archived ? 'archived' : 'open' };
-    const docs = owner
+    const unfiltered = owner
       ? await this.getAllForPsychologist(owner, params)
       : await this.getAll(params);
-    if (legacy) return docs;
+    const websiteLinks = await this.handoffs.linkedRequests(
+      unfiltered.map((doc) => String(doc._id)),
+    );
+    const linked = new Map<string, LinkedRequestSelection>();
+    const docs = (
+      await Promise.all(
+        unfiltered.map(async (doc) => {
+          const id = String(doc._id);
+          const request = websiteLinks.get(id);
+          if (!request) return doc;
+          const personal = !!owner && actor.owner === owner;
+          const selection = personal
+            ? { owner, revision: request.websiteHandoff?.revision }
+            : undefined;
+          if (
+            actor.clientName &&
+            actor.clientName === process.env.BOT_CLIENT_NAME &&
+            !personal
+          )
+            return null;
+          try {
+            await this.handoffs.visibleLinked(request, actor, selection);
+          } catch (error) {
+            if (
+              error instanceof ConflictException ||
+              error instanceof NotFoundException
+            )
+              return null;
+            throw error;
+          }
+          if (personal) linked.set(id, selection);
+          return doc;
+        }),
+      )
+    ).filter((doc): doc is TherapyRequestDocument => !!doc);
+    const menuRow = (
+      doc: TherapyRequestDocument,
+      selection: LinkedRequestSelection,
+    ) => ({
+      _id: String(doc._id),
+      name: doc.name,
+      accepted: doc.accepted,
+      createdAt: doc.createdAt,
+      status:
+        doc.status === 'archived'
+          ? 'archived'
+          : doc.accepted
+          ? 'accepted'
+          : 'pending',
+      handoffSelection: selection,
+      clientEntryId: doc.clientEntryId,
+      ...(doc.acceptancePending ? { acceptancePending: true } : {}),
+      ...(!doc.acceptancePending
+        ? {
+            expectedVersion: courseVersion(
+              doc.accepted ? 'pair' : 'pending',
+              selection.owner,
+              String(doc._id),
+              rawId(doc.clientEntryId),
+              doc.courseRevision,
+            ),
+          }
+        : {}),
+    });
+    if (legacy)
+      return docs.map((doc) =>
+        linked.has(String(doc._id))
+          ? menuRow(doc, linked.get(String(doc._id)))
+          : doc,
+      );
     const counts = await new CourseRecords(
       this.therapyRequestModel.db.db,
     ).listLinkCounts(
@@ -160,6 +350,8 @@ export class TherapyRequestsService {
         .map((d) => rawId(d._id)),
     );
     return docs.map((doc) => {
+      const selection = linked.get(String(doc._id));
+      if (selection) return menuRow(doc, selection);
       const row = doc.toObject(),
         psychologist = rawId(doc.psychologist?._id);
       const broken = doc.acceptancePending
@@ -408,6 +600,9 @@ export class TherapyRequestsService {
     if (!validId) {
       return null;
     }
+    if (await this.handoffs.linkedRequest(validId)) {
+      throw new ConflictException({ code: 'use_website_handoff' });
+    }
 
     const existingRequest = await this.getById(validId);
     const shouldReclassify =
@@ -573,6 +768,12 @@ export class TherapyRequestsService {
     psychologistId?: string,
     choice?: AcceptTherapyRequestDto,
   ): Promise<boolean> {
+    if (await this.handoffs.linkedRequest(therapyRequestId)) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'handoff_selection_required',
+      });
+    }
     if (isLegacyCourseSchema()) {
       if (choice) requirePreparedCourseSchema();
       return this.acceptLegacyRequest(therapyRequestId, psychologistId);
@@ -589,6 +790,7 @@ export class TherapyRequestsService {
       .findOneAndUpdate(
         {
           _id: validId,
+          sourceApplicationId: null,
           accepted: { $ne: true },
           psychologist: psychologistId
             ? valueToObjectId(psychologistId)
@@ -645,12 +847,19 @@ export class TherapyRequestsService {
     if (!validId) {
       return false;
     }
+    if (await this.handoffs.linkedRequest(validId)) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'handoff_selection_required',
+      });
+    }
 
     const legacy = isLegacyCourseSchema();
     const rejected = await this.therapyRequestModel
       .findOneAndUpdate(
         {
           _id: validId,
+          sourceApplicationId: null,
           accepted: { $ne: true },
           ...(!legacy
             ? {
@@ -709,9 +918,15 @@ export class TherapyRequestsService {
       conflict('COURSE_PROTECTED', id);
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(id: string, actor?: CourseActor): Promise<boolean> {
     const validId = validateObjectId(id);
     if (!validId) return false;
+    const linked = await this.handoffs.linkedRequest(validId);
+    if (linked) {
+      if (!actor || !canManageApplication(actor.roles))
+        throw new ForbiddenException();
+      return this.handoffs.mutateLinked(linked, actor, 'delete');
+    }
     if (isLegacyCourseSchema()) await this.checkLegacyRequestLinks(validId);
     const removed = await this.therapyRequestModel.findOneAndDelete({
       _id: validId,
