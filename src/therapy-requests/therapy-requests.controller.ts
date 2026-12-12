@@ -35,6 +35,11 @@ import { joiCreateTherapyRequestSchema } from './schemas/joi.create-therapy-requ
 import { joiUpdateTherapyRequestSchema } from './schemas/joi.update-therapy-request.schema';
 import { TherapyRequestsGuard } from './therapy-requests.guard';
 import { TherapyRequestsService } from './therapy-requests.service';
+import { LinkedRequestSelection } from '@/applications/application-handoff.service';
+import {
+  linkedMutationSchema,
+  linkedSelectionSchema,
+} from './schemas/joi.linked-therapy-request.schema';
 
 @Controller('therapy-requests')
 @Roles(Role.Admin, Role.Editor, Role.Psychologist)
@@ -61,6 +66,42 @@ export class TherapyRequestsController {
     return this.therapyRequestService.detail(
       therapyRequestId,
       this.actor(request),
+    );
+  }
+
+  @Get('linked/:linkedRequestId')
+  @Roles(Role.Psychologist)
+  @Header('Cache-Control', 'private, no-store')
+  linkedDetail(
+    @Param('linkedRequestId') id: string,
+    @Request() request: EnhancedRequest,
+    @Query(new JoiValidationPipe(linkedSelectionSchema))
+    selection: LinkedRequestSelection,
+  ) {
+    return this.therapyRequestService.linkedDetail(
+      id,
+      this.actor(request),
+      selection,
+    );
+  }
+
+  @Post('linked/:linkedRequestId')
+  @Roles(Role.Psychologist)
+  @HttpCode(200)
+  linkedMutation(
+    @Param('linkedRequestId') id: string,
+    @Request() request: EnhancedRequest,
+    @Body(new JoiValidationPipe(linkedMutationSchema))
+    command: LinkedRequestSelection & {
+      action: 'accept' | 'decline' | 'redirect';
+      target?: string;
+      choice?: AcceptTherapyRequestDto;
+    },
+  ) {
+    return this.therapyRequestService.linkedMutation(
+      id,
+      this.actor(request),
+      command,
     );
   }
 
@@ -113,23 +154,25 @@ export class TherapyRequestsController {
 
   @Post(':therapyRequestId/archive')
   @HttpCode(200)
-  archive(
+  async archive(
     @Request() req: EnhancedRequest,
     @Param('therapyRequestId') requestId: string,
     @Body(new JoiValidationPipe(archiveSchema)) dto: ArchiveCommand,
   ) {
+    await this.therapyRequestService.assertCourseHandoffTransition(requestId);
     return this.therapyRequestService
       .archive()
       .transition({ requestId }, this.actor(req), 'archive', dto);
   }
   @Post(':therapyRequestId/restore')
   @HttpCode(200)
-  restore(
+  async restore(
     @Request() req: EnhancedRequest,
     @Param('therapyRequestId') requestId: string,
     @Body(new JoiValidationPipe(restoreSchema))
     dto: Pick<ArchiveCommand, 'expectedVersion'>,
   ) {
+    await this.therapyRequestService.assertCourseHandoffTransition(requestId);
     return this.therapyRequestService
       .archive()
       .transition({ requestId }, this.actor(req), 'restore', dto);
@@ -197,8 +240,14 @@ export class TherapyRequestsController {
 
   @Delete(':therapyRequestId')
   @Roles(Role.Admin, Role.Editor)
-  remove(@Param('therapyRequestId') therapyRequestId: string) {
-    return this.therapyRequestService.remove(therapyRequestId);
+  remove(
+    @Param('therapyRequestId') therapyRequestId: string,
+    @Request() request: EnhancedRequest,
+  ) {
+    return this.therapyRequestService.remove(
+      therapyRequestId,
+      this.actor(request),
+    );
   }
 
   // A psychologist's writes are conditional on still owning the request, so

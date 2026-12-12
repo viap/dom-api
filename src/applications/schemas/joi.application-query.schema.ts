@@ -12,6 +12,7 @@ export const applicationQuerySchema = Joi.object({
     .valid(...Object.values(ApplicationStatus))
     .optional(),
   assignedTo: joiObjectId.optional(),
+  followup: Joi.string().valid('contact', 'psychologist').optional(),
   limit: Joi.number().integer().min(1).max(100).default(20),
   offset: Joi.number().integer().min(0).default(0),
 });

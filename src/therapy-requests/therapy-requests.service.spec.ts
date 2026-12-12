@@ -1,3 +1,4 @@
+import { ApplicationHandoffService } from '@/applications/application-handoff.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
 import { TherapyRequestsService } from './therapy-requests.service';
@@ -73,6 +74,10 @@ describe('RequestsService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TherapyRequestsService,
+        {
+          provide: ApplicationHandoffService,
+          useValue: { linkedRequest: jest.fn().mockResolvedValue(null) },
+        },
         {
           provide: getModelToken(TherapyRequest.name),
           useValue: therapyRequestModel,

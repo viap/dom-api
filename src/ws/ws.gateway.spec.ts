@@ -1,3 +1,5 @@
+import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
+import { assignmentCapability } from '@/applications/schemas/joi.application-assignment-delivery.schema';
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotificationsService } from '../notifications/notifications.service';
 import { WsGateway } from './ws.gateway';
@@ -9,6 +11,7 @@ describe('WsGateway', () => {
     addReceived: jest.Mock;
   };
   let connectionHandler: (client: unknown) => void;
+  let delivery: { due: jest.Mock; claim: jest.Mock; report: jest.Mock };
   const originalBotClientName = process.env.BOT_CLIENT_NAME;
   const originalBotClientPassword = process.env.BOT_CLIENT_PASSWORD;
 
@@ -24,10 +27,19 @@ describe('WsGateway', () => {
       getAllActiveForBot: jest.fn(),
       addReceived: jest.fn().mockResolvedValue(true),
     };
+    delivery = {
+      due: jest.fn().mockResolvedValue([]),
+      claim: jest.fn().mockResolvedValue({ duties: ['psychologist'] }),
+      report: jest.fn().mockResolvedValue(true),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WsGateway,
+        {
+          provide: ApplicationAssignmentDeliveryService,
+          useValue: delivery,
+        },
         { provide: NotificationsService, useValue: mockNotificationsService },
       ],
     }).compile();
@@ -115,6 +127,83 @@ describe('WsGateway', () => {
       'n1',
       'u1',
     );
+  });
+
+  describe('personal assignment delivery', () => {
+    const capability = assignmentCapability;
+    const session = { userId: '1'.repeat(24), telegramId: '1234' };
+    const due = { capability, sessions: [session] };
+    const claim = {
+      capability,
+      applicationId: '2'.repeat(24),
+      key: '3'.repeat(64),
+      session,
+    };
+    const result = {
+      capability,
+      claimId: 'cad69854-2fb1-45ee-a63f-545f11244f89',
+      result: { outcome: 'sent', messageId: 12 },
+    };
+
+    it('rejects personal delivery requests from an untrusted socket', async () => {
+      const client = createClient('untrusted-assignments') as never;
+      connectionHandler(client);
+
+      await expect(gateway.assignmentsDue(client, due)).resolves.toBe(false);
+      await expect(gateway.assignmentClaim(client, claim)).resolves.toBe(false);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      expect(delivery.due).not.toHaveBeenCalled();
+      expect(delivery.claim).not.toHaveBeenCalled();
+      expect(delivery.report).not.toHaveBeenCalled();
+    });
+
+    it('requires capability negotiation on each bot connection', async () => {
+      const client = createClient('assignments', botHeader) as never;
+      connectionHandler(client);
+
+      await expect(gateway.assignmentClaim(client, claim)).resolves.toBe(false);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      await expect(
+        gateway.assignmentsDue(client, { ...due, capability: 'older-bot' }),
+      ).resolves.toBe(false);
+      await expect(gateway.assignmentClaim(client, claim)).resolves.toBe(false);
+      expect(delivery.due).not.toHaveBeenCalled();
+      expect(delivery.claim).not.toHaveBeenCalled();
+      expect(delivery.report).not.toHaveBeenCalled();
+
+      await expect(gateway.assignmentsDue(client, due)).resolves.toEqual({
+        capability,
+        candidates: [],
+      });
+      expect(delivery.due).toHaveBeenCalledWith([session]);
+
+      await expect(
+        gateway.assignmentClaim(client, { ...claim, key: 'invalid' }),
+      ).resolves.toBe(false);
+      await expect(
+        gateway.assignmentResult(client, {
+          ...result,
+          result: { outcome: 'sent' },
+        }),
+      ).resolves.toBe(false);
+      expect(delivery.claim).not.toHaveBeenCalled();
+      expect(delivery.report).not.toHaveBeenCalled();
+
+      await expect(gateway.assignmentClaim(client, claim)).resolves.toEqual({
+        duties: ['psychologist'],
+      });
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(true);
+      expect(delivery.claim).toHaveBeenCalledWith(
+        claim.applicationId,
+        claim.key,
+        session,
+      );
+      expect(delivery.report).toHaveBeenCalledWith(result.claimId, result.result);
+      gateway.handleDisconnect(client);
+      connectionHandler(client);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      expect(delivery.report).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

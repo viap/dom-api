@@ -12,6 +12,8 @@ import { TherapyRequest } from '../src/therapy-requests/schemas/therapy-request.
 import { TherapySession } from '../src/therapy-sessions/schemas/therapy-session.schema';
 import { User } from '../src/users/schemas/user.schema';
 import { TestAppModule } from './test-app.module';
+import { Application } from '@/applications/schemas/application.schema';
+import { ApplicationAssignmentDelivery } from '@/applications/schemas/application-assignment-delivery.schema';
 
 // Mock models for all MongoDB collections
 const mockModel = {
@@ -40,6 +42,10 @@ describe('AppController (e2e)', () => {
       .overrideProvider(getModelToken(TherapySession.name))
       .useValue(mockModel)
       .overrideProvider(getModelToken(TherapyRequest.name))
+      .useValue(mockModel)
+      .overrideProvider(getModelToken(Application.name))
+      .useValue(mockModel)
+      .overrideProvider(getModelToken(ApplicationAssignmentDelivery.name))
       .useValue(mockModel)
       .overrideProvider(getModelToken(Company.name))
       .useValue(mockModel)

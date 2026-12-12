@@ -4,6 +4,12 @@ import { Contact, contactSchema } from '@/common/schemas/contact.schema';
 import { UserDocument } from '@/users/schemas/user.schema';
 import { ApplicationFormType } from '../enums/application-form-type.enum';
 import { ApplicationStatus } from '../enums/application-status.enum';
+import type { ClarifiedContact } from '../application-editor';
+import type {
+  ApplicationHandoff,
+  AssignmentNotice,
+  HandoffReservation,
+} from '../types/application-handoff';
 import {
   PreferredContact,
   PreferredContactType,
@@ -106,6 +112,16 @@ export class Application {
 
   @Prop({ required: true, default: 1 })
   schemaVersion: number;
+
+  @Prop() editRevision?: number;
+  @Prop() coordinatorRevision?: number;
+  @Prop({ type: Object }) coordinatorNotice?: AssignmentNotice;
+  @Prop({ type: Object }) clarifiedContact?: ClarifiedContact | null;
+  @Prop({ type: String }) clarifiedTelegramUsername?: string | null;
+  @Prop({ type: String }) telegramUsernameOverride?: string | null;
+  @Prop({ type: Object }) handoff?: ApplicationHandoff;
+  @Prop({ type: Object }) reservation?: HandoffReservation;
+  @Prop() activeSave?: string;
 }
 
 export const applicationSchema = SchemaFactory.createForClass(Application);
@@ -115,3 +131,30 @@ applicationSchema.index(
   { sparse: true },
 );
 applicationSchema.index({ 'source.entityType': 1, 'source.entityId': 1 });
+applicationSchema.index({ 'handoff.state': 1, 'handoff.notice.dueAt': 1 });
+applicationSchema.index({
+  'coordinatorNotice.state': 1,
+  'coordinatorNotice.dueAt': 1,
+});
+applicationSchema.index({
+  'handoff.notice.state': 1,
+  'handoff.notice.dueAt': 1,
+});
+applicationSchema.index({
+  'handoff.followup.state': 1,
+  'handoff.followup.dueAt': 1,
+});
+applicationSchema.index({
+  'coordinatorNotice.state': 1,
+  'coordinatorNotice.expiresAt': 1,
+});
+applicationSchema.index({
+  'handoff.notice.state': 1,
+  'handoff.notice.expiresAt': 1,
+});
+applicationSchema.index({
+  'handoff.followup.state': 1,
+  'handoff.followup.expiresAt': 1,
+});
+applicationSchema.index({ 'reservation.id': 1 }, { sparse: true });
+applicationSchema.index({ activeSave: 1 }, { sparse: true });

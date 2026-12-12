@@ -33,6 +33,10 @@ export class TherapyRequestsGuard implements CanActivate {
       }
 
       const roles = request.userContext.roles || [];
+      const params = request.params || {};
+      if (params.linkedRequestId) {
+        return this.isBotPsychologist(request);
+      }
       if (roles.includes(Role.Admin) || roles.includes(Role.Editor)) {
         return true;
       }
@@ -42,7 +46,6 @@ export class TherapyRequestsGuard implements CanActivate {
       }
 
       const ownId = request.psychologistContext.id;
-      const params = request.params || {};
 
       if (params.psychologistId) {
         return (
@@ -61,5 +64,15 @@ export class TherapyRequestsGuard implements CanActivate {
     } catch {}
 
     return false;
+  }
+
+  private isBotPsychologist(request: EnhancedRequest) {
+    const actor = request.userContext;
+    return (
+      !!actor.clientName &&
+      actor.clientName === process.env.BOT_CLIENT_NAME &&
+      actor.roles.includes(Role.Psychologist) &&
+      !!request.psychologistContext
+    );
   }
 }

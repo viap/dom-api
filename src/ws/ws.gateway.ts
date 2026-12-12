@@ -12,6 +12,13 @@ import { isTrustedApiClient } from '@/auth/utils/client-ip';
 import extractApiClientFromHeaders from '@/common/utils/extract-api-client-from-headers';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { NotificationDocument } from '@/notifications/schemas/notification.schema';
+import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
+import {
+  assignmentCapability,
+  assignmentClaimSchema,
+  assignmentResultSchema,
+  assignmentsDueSchema,
+} from '@/applications/schemas/joi.application-assignment-delivery.schema';
 
 // The gateway serves only dom-bot: notification batches carry applicant
 // contacts and receipts act on behalf of users. dom-web has no socket client.
@@ -32,10 +39,14 @@ const webSocketPort = process.env.WEBSOCKET_PORT
   },
 })
 export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
+  private readonly assignmentSockets = new Set<string>();
   @WebSocketServer()
   server: Server;
 
-  constructor(private notificationsService: NotificationsService) {}
+  constructor(
+    private notificationsService: NotificationsService,
+    private readonly assignmentDelivery: ApplicationAssignmentDeliveryService,
+  ) {}
 
   onModuleInit() {
     this.server.on('connection', (client: Socket) => {
@@ -46,6 +57,7 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
         client.emit('inited', {
           clientId: client.id,
           apiClient: initClient.name,
+          capabilities: [assignmentCapability],
         });
         return;
       }
@@ -57,6 +69,52 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
 
   handleDisconnect(client: Socket) {
     botSockets.delete(client.id);
+    this.assignmentSockets.delete(client.id);
+  }
+
+  @SubscribeMessage('application-assignments/due')
+  async assignmentsDue(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    if (!botSockets.has(client.id)) return false;
+    const { value, error } = assignmentsDueSchema.validate(input);
+    if (error || !value) return false;
+    this.assignmentSockets.add(client.id);
+    return {
+      capability: assignmentCapability,
+      candidates: await this.assignmentDelivery.due(value.sessions),
+    };
+  }
+
+  @SubscribeMessage('application-assignments/claim')
+  async assignmentClaim(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    if (!botSockets.has(client.id) || !this.assignmentSockets.has(client.id))
+      return false;
+    const { value, error } = assignmentClaimSchema.validate(input);
+    return error || !value
+      ? false
+      : (await this.assignmentDelivery.claim(
+          value.applicationId,
+          value.key,
+          value.session,
+        )) ?? false;
+  }
+
+  @SubscribeMessage('application-assignments/result')
+  async assignmentResult(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    if (!botSockets.has(client.id) || !this.assignmentSockets.has(client.id))
+      return false;
+    const { value, error } = assignmentResultSchema.validate(input);
+    return error || !value
+      ? false
+      : this.assignmentDelivery.report(value.claimId, value.result);
   }
 
   @SubscribeMessage('notifications/get-all-batch')

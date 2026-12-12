@@ -24,11 +24,20 @@ import {
 } from './notification-routing/schemas/application-notification-route.schema';
 import { ApplicationNotificationRoutesController } from './notification-routing/application-notification-routes.controller';
 import { ApplicationNotificationRoutesService } from './notification-routing/application-notification-routes.service';
+import { ApplicationHandoffModule } from './application-handoff.module';
+import {
+  ApplicationEditorOperation,
+  applicationEditorOperationSchema,
+} from './schemas/application-editor-operation.schema';
 
 @Module({
   imports: [
     MongooseModule.forFeature([
       { name: Application.name, schema: applicationSchema },
+      {
+        name: ApplicationEditorOperation.name,
+        schema: applicationEditorOperationSchema,
+      },
       { name: ApplicationMessage.name, schema: applicationMessageSchema },
       {
         name: ApplicationNotificationRoute.name,
@@ -43,6 +52,7 @@ import { ApplicationNotificationRoutesService } from './notification-routing/app
     UsersModule,
     NotificationsModule,
     TelegramContactModule,
+    ApplicationHandoffModule,
   ],
   controllers: [
     ApplicationsController,

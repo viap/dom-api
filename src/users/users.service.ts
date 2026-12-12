@@ -441,10 +441,21 @@ export class UsersService {
       .collection('therapyrequests')
       .findOne(
         {
-          acceptancePending: true,
           $or: [
-            { 'acceptance.userId': validId },
-            { 'acceptance.ownerUserId': validId },
+            {
+              acceptancePending: true,
+              $or: [
+                { 'acceptance.userId': validId },
+                { 'acceptance.ownerUserId': validId },
+              ],
+            },
+            {
+              accepted: { $ne: true },
+              $or: [
+                { 'legacyHandoffAcceptance.userId': validId },
+                { 'legacyHandoffAcceptance.ownerUserId': validId },
+              ],
+            },
           ],
         },
         { projection: { _id: 1 } },
