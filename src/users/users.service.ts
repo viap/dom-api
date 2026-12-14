@@ -11,7 +11,14 @@ import {
   withLegacyRosterWrite,
 } from '@/psychologists/course-runtime';
 import { Role } from '@/roles/enums/roles.enum';
-import { ConflictException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import * as bcrypt from 'bcrypt';
 import { QueryFilter, Model, Types } from 'mongoose';
@@ -34,6 +41,10 @@ export type UserRoleIdentityProjection = {
   roles: Array<Role>;
   telegramId?: string;
 };
+
+const credentialFields = '+mustChangePassword +webCredentialVersion';
+const versionFilter = (version: number) =>
+  version === 0 ? { $in: [0, null] } : version;
 
 @Injectable()
 export class UsersService {
@@ -104,6 +115,85 @@ export class UsersService {
       return null;
     }
     return this.userModel.findById(validId).exec();
+  }
+
+  async getSessionUser(
+    id: string,
+    withPassword = false,
+  ): Promise<UserDocument> {
+    const validId = validateObjectId(id);
+    if (!validId) return null;
+    return this.userModel
+      .findById(validId)
+      .select(withPassword ? credentialFields + ' +password' : credentialFields)
+      .exec();
+  }
+
+  async passwordSetup(id: string) {
+    const user = await this.getSessionUser(id);
+    if (!user) throw new NotFoundException();
+    return {
+      expectedLogin: user.login ?? null,
+      expectedCredentialVersion: user.webCredentialVersion ?? 0,
+      telegramUsername: user.contacts?.find(
+        (c) => c.network === SocialNetworks.Telegram && c.username,
+      )?.username,
+    };
+  }
+
+  async replacePassword(
+    user: UserDocument,
+    newPassword: string,
+    firstLogin: boolean,
+  ) {
+    if (await this.comparePassword(newPassword, user.password)) {
+      throw new BadRequestException({ code: 'PASSWORD_UNCHANGED' });
+    }
+    const updated = await this.userModel
+      .findOneAndUpdate(
+        {
+          _id: user._id,
+          password: user.password,
+          ...(firstLogin ? { login: user.login } : {}),
+          mustChangePassword: firstLogin ? true : { $in: [false, null] },
+          webCredentialVersion: versionFilter(user.webCredentialVersion ?? 0),
+        },
+        {
+          $set: {
+            password: await this.hashPassword(newPassword),
+            mustChangePassword: false,
+          },
+          $inc: { webCredentialVersion: 1 },
+        },
+        { returnDocument: 'after' },
+      )
+      .select(credentialFields)
+      .exec();
+    if (!updated) throw new ConflictException({ code: 'CREDENTIALS_CHANGED' });
+    return updated;
+  }
+
+  async changeOwnPassword(
+    id: string,
+    version: number,
+    currentPassword: string,
+    newPassword: string,
+  ) {
+    const user = await this.getSessionUser(id, true);
+    if (
+      !user ||
+      (user.webCredentialVersion ?? 0) !== version ||
+      user.mustChangePassword
+    ) {
+      throw new ConflictException({ code: 'CREDENTIALS_CHANGED' });
+    }
+    if (
+      !user.password ||
+      !(await this.comparePassword(currentPassword, user.password))
+    ) {
+      throw new BadRequestException({ code: 'CURRENT_PASSWORD_INVALID' });
+    }
+    await this.replacePassword(user, newPassword, false);
   }
 
   async getRolesByIds(
@@ -225,23 +315,28 @@ export class UsersService {
 
     let user = await this.userModel
       .findOne({ login: normalizedLogin })
-      .select('+password')
+      .select('+password ' + credentialFields)
       .exec();
 
-    // Fallback: find by Telegram username (case-insensitive) if no login match
-    if (!user) {
+    // Legacy accounts may still sign in by Telegram username. Once credentials
+    // rotate, only the assigned web login identifies the account here.
+    if (!user && authUser.newPassword === undefined) {
       user = await this.userModel
         .findOne({
+          webCredentialVersion: versionFilter(0),
           'contacts.username': {
             $regex: new RegExp(`^${escapeRegExp(normalizedLogin)}$`, 'i'),
           },
           'contacts.network': SocialNetworks.Telegram,
         })
-        .select('+password')
+        .select('+password ' + credentialFields)
         .exec();
     }
 
-    if (!user || !user.password) {
+    if (
+      !user?.password ||
+      (user.mustChangePassword && user.login !== normalizedLogin)
+    ) {
       return null;
     }
 
@@ -254,10 +349,30 @@ export class UsersService {
     // password is verified. validateUniqueLogin throws ConflictException (409).
     if (!user.login) {
       await this.validateUniqueLogin(normalizedLogin);
-      await this.userModel.findByIdAndUpdate(user._id, {
-        login: normalizedLogin,
-      });
-      user.login = normalizedLogin;
+      try {
+        const updated = await this.userModel
+          .findOneAndUpdate(
+            {
+              _id: user._id,
+              login: user.login ?? null,
+              password: user.password,
+              webCredentialVersion: versionFilter(
+                user.webCredentialVersion ?? 0,
+              ),
+            },
+            { $set: { login: normalizedLogin } },
+            { returnDocument: 'after' },
+          )
+          .select(credentialFields)
+          .exec();
+        if (!updated)
+          throw new ConflictException({ code: 'CREDENTIALS_CHANGED' });
+        return updated;
+      } catch (error) {
+        if (this.isMongoDuplicateLoginError(error))
+          throw new ConflictException();
+        throw error;
+      }
     }
 
     return user;
@@ -369,55 +484,55 @@ export class UsersService {
     });
   }
 
-  async update(id: string, updateData: UpdateUserDto): Promise<UserDocument> {
+  async update(
+    id: string,
+    updateData: UpdateUserDto,
+    editorOnly = false,
+  ): Promise<UserDocument> {
     const validId = validateObjectId(id);
-    if (!validId) {
-      return null;
-    }
-
-    const userData = { ...updateData };
-    if (userData.login) {
-      userData.login = normalizeLogin(userData.login);
-    }
-
-    // Validate unique login before update (excluding current user)
-    if (userData.login) {
-      await this.validateUniqueLogin(userData.login, validId);
-    }
-
-    if (userData.password) {
-      userData.password = await this.hashPassword(userData.password);
-    }
-
-    // NOTICE: add notification about roles update - ?
-    // const { roles = [] } = updateData;
-    // const user = await this.userModel.findById(id).exec();
-
-    // if (user && roles.length) {
-    //   const addedRoles: Array<Role> = roles.filter((role) => {
-    //     return !user.roles.includes(role) && Object.values(Role).includes(role);
-    //   });
-
-    //   const removedRoles: Array<Role> = user.roles.filter((role) => {
-    //     return roles.length ? !roles.includes(role) : false;
-    //   });
-
-    //   // if(addedRoles.length){
-    //   //   await this.notificationService.create({
-    //   //     type: NotificationTypes.TRANSFER_THERAPY_REQUEST,
-    //   //     roles: [Role.Psychologist],
-    //   //     recipients: [psychologist.user._id.toString()],
-    //   //   });
-    //   // }
-    // }
-
-    try {
-      await this.userModel.findByIdAndUpdate(validId, userData, { new: true });
-      return this.getById(validId);
-    } catch (error) {
-      if (this.isMongoDuplicateLoginError(error)) {
-        throw new ConflictException('User with this login already exists');
+    if (!validId) throw new NotFoundException();
+    const { password, expectedLogin, expectedCredentialVersion, ...fields } =
+      updateData;
+    const filter: QueryFilter<User> = { _id: validId };
+    if (editorOnly) filter.roles = { $nin: [Role.Admin, Role.Editor] };
+    if (fields.login !== undefined) fields.login = normalizeLogin(fields.login);
+    const settingPassword = password !== undefined;
+    if (settingPassword) {
+      if (
+        expectedLogin === undefined ||
+        expectedCredentialVersion === undefined
+      ) {
+        throw new BadRequestException({ code: 'PASSWORD_SETUP_REQUIRED' });
       }
+      const login = fields.login ?? expectedLogin;
+      if (!login || login !== normalizeLogin(login) || login.length > 100) {
+        throw new BadRequestException({ code: 'LOGIN_REQUIRED' });
+      }
+      filter.login = expectedLogin;
+      filter.webCredentialVersion = versionFilter(expectedCredentialVersion);
+    }
+    const update = settingPassword
+      ? {
+          $set: {
+            ...fields,
+            password: await this.hashPassword(password),
+            mustChangePassword: true,
+          },
+          $inc: { webCredentialVersion: 1 },
+        }
+      : { $set: fields };
+    try {
+      const result = await this.userModel
+        .findOneAndUpdate(filter, update, { returnDocument: 'after' })
+        .exec();
+      if (result) return result;
+      if (editorOnly) throw new ForbiddenException();
+      if (settingPassword)
+        throw new ConflictException({ code: 'CREDENTIALS_CHANGED' });
+      throw new NotFoundException();
+    } catch (error) {
+      if (this.isMongoDuplicateLoginError(error))
+        throw new ConflictException({ code: 'LOGIN_TAKEN' });
       throw error;
     }
   }

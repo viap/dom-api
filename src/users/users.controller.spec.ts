@@ -379,7 +379,11 @@ describe('Users Controller', () => {
 
       await controller.update(editorActor, 'target-id', updateUserDto);
 
-      expect(service.update).toHaveBeenCalledWith('target-id', updateUserDto);
+      expect(service.update).toHaveBeenCalledWith(
+        'target-id',
+        updateUserDto,
+        true,
+      );
     });
 
     it('lets admins change roles and credentials', async () => {

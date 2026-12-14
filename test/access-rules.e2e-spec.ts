@@ -95,9 +95,14 @@ function model(handlers: Record<string, (...args: any[]) => unknown> = {}) {
                     }
                     return filter?.sourceApplicationId
                       ? null
-                      : { _id: REQUEST_OF_P2, psychologist: P2, accepted: false };
+                      : {
+                          _id: REQUEST_OF_P2,
+                          psychologist: P2,
+                          accepted: false,
+                        };
                   }
-                  if (name === 'psychologists') return { _id: P2, user: P2_USER };
+                  if (name === 'psychologists')
+                    return { _id: P2, user: P2_USER };
                   if (name === 'users') return { _id: P2_USER };
                   return null;
                 },
@@ -142,7 +147,19 @@ describe('Access rules (e2e)', () => {
     const overrides: Array<[string, unknown]> = [
       [
         User.name,
-        model({ findById: (userId: string) => users[userId] ?? null }),
+        model({
+          findById: (userId: string) => users[userId] ?? null,
+          findOneAndUpdate: (filter: {
+            _id: string;
+            roles?: { $nin: string[] };
+          }) => {
+            const target = users[filter._id];
+            return target &&
+              !target.roles.some((role) => filter.roles?.$nin.includes(role))
+              ? target
+              : null;
+          },
+        }),
       ],
       [
         Psychologist.name,
@@ -284,6 +301,32 @@ describe('Access rules (e2e)', () => {
     ['GET', '/booking-system/bookings', PLAIN, 403, null],
     ['GET', '/booking-system/bookings', ADMIN, 200, null],
     ['GET', '/users/me', DELETED, 401, null],
+    [
+      'POST',
+      '/users/me/password',
+      PLAIN,
+      403,
+      { currentPassword: 'old', newPassword: 'fresh' },
+    ],
+    [
+      'PUT',
+      '/users/' + ADMIN.toUpperCase(),
+      ADMIN,
+      403,
+      { login: 'changed', password: 'temporary', roles: [] },
+    ],
+    ['GET', '/users/' + ADMIN + '/password-setup', ADMIN, 403, null],
+    ['GET', '/users/' + PLAIN + '/password-setup', EDITOR, 403, null],
+    ['PUT', '/users/' + PLAIN, ADMIN, 400, { password: 'temporary' }],
+    [
+      'PUT',
+      '/users/' + PLAIN,
+      EDITOR,
+      200,
+      { name: 'ordinary', descr: 'description' },
+    ],
+    ['PUT', '/users/' + EDITOR_ACCOUNTANT, EDITOR, 403, { name: 'privileged' }],
+    ['PUT', '/users/' + PLAIN, ACCOUNTANT, 403, { name: 'private' }],
     ['PUT', `/users/${P1_USER}`, EDITOR, 403, contactsUpdate],
     ['PUT', `/users/${P1_USER}`, ADMIN, 200, contactsUpdate],
     [
