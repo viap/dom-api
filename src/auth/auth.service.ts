@@ -1,4 +1,10 @@
-import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createHash } from 'crypto';
 import { ApiClientsService } from '@/api-clients/api-clients.service';
@@ -67,6 +73,7 @@ export class AuthService {
 
     const payload: UserContext = {
       userId: user._id.toString(),
+      authMethod: 'telegram',
       roles: user.roles,
       clientName: initClient.name,
     };
@@ -93,7 +100,7 @@ export class AuthService {
       throw new AuthFailureError(AuthFailureReason.InvalidApiClient);
     }
 
-    const user = await this.userService.getByAuthUser(authUser);
+    let user = await this.userService.getByAuthUser(authUser);
 
     if (!user) {
       this.logAuthFailure({
@@ -103,8 +110,29 @@ export class AuthService {
       throw new AuthFailureError(AuthFailureReason.InvalidUserCredentials);
     }
 
+    if (authUser.newPassword !== undefined) {
+      if (
+        !user.mustChangePassword ||
+        user._id.toString() !== authUser.passwordChangeUserId ||
+        user.webCredentialVersion !== authUser.passwordChangeVersion
+      )
+        throw new ConflictException({ code: 'CREDENTIALS_CHANGED' });
+      user = await this.userService.replacePassword(
+        user,
+        authUser.newPassword,
+        true,
+      );
+    } else if (user.mustChangePassword) {
+      throw new ForbiddenException({
+        code: 'PASSWORD_CHANGE_REQUIRED',
+        passwordChangeUserId: user._id.toString(),
+        passwordChangeVersion: user.webCredentialVersion ?? 0,
+      });
+    }
     const payload: UserContext = {
       userId: user._id.toString(),
+      authMethod: 'password',
+      webCredentialVersion: user.webCredentialVersion ?? 0,
       roles: user.roles,
       clientName: initClient.name,
     };

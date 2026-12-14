@@ -150,6 +150,8 @@ export class MyEntityModule {}
 
 ## Authentication & Authorization
 
+Password writes use a single conditional MongoDB update over the verified credential state. Preserve the signed authentication method and original credential version through refresh. Keep hashes, rotation flags and credential versions out of user DTOs.
+
 All routes are protected by the global `AuthGuard` + `RolesGuard` in `AppModule`. Never add these guards to individual controllers.
 
 **Decorator quick reference:**

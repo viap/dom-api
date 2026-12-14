@@ -26,7 +26,7 @@ describe('AuthGuard', () => {
     } as any;
 
     usersService = {
-      getById: jest.fn(),
+      getSessionUser: jest.fn(),
     } as any;
 
     reflector = {
@@ -43,7 +43,7 @@ describe('AuthGuard', () => {
       clientName: 'domWeb',
     });
     const user = { _id: 'user-id', roles: [Role.User] };
-    usersService.getById.mockResolvedValue(user as any);
+    usersService.getSessionUser.mockResolvedValue(user as any);
     const request: Record<string, any> = {
       headers: { authorization: 'Bearer token' },
     };
@@ -57,12 +57,43 @@ describe('AuthGuard', () => {
     });
   });
 
+  it.each([
+    [{ authMethod: 'password', webCredentialVersion: 2 }, 2, false, true],
+    [{ authMethod: 'password', webCredentialVersion: 1 }, 2, false, false],
+    [{ authMethod: 'password', webCredentialVersion: 2 }, 2, true, false],
+    [{ authMethod: 'telegram' }, 2, true, true],
+    [{}, 0, false, true],
+    [{}, 1, false, false],
+    [{ webCredentialVersion: 0 }, 0, false, false],
+    [{ authMethod: 'password' }, 0, false, false],
+    [{ authMethod: 'telegram', webCredentialVersion: 0 }, 0, false, false],
+  ] as const)(
+    'checks signed method and version %j against %s/%s',
+    async (claims, version, flag, allowed) => {
+      authService.verifyToken.mockResolvedValue({
+        userId: 'user-id',
+        roles: [],
+        ...claims,
+      } as any);
+      usersService.getSessionUser.mockResolvedValue({
+        roles: [],
+        webCredentialVersion: version,
+        mustChangePassword: flag,
+      } as any);
+      const check = guard.canActivate(
+        createContext({ headers: { authorization: 'Bearer test' } }),
+      );
+      if (allowed) await expect(check).resolves.toBe(true);
+      else await expect(check).rejects.toThrow(UnauthorizedException);
+    },
+  );
+
   it('rejects tokens of deleted users', async () => {
     authService.verifyToken.mockResolvedValue({
       userId: 'user-id',
       roles: [Role.Admin],
     });
-    usersService.getById.mockResolvedValue(null);
+    usersService.getSessionUser.mockResolvedValue(null);
 
     await expect(
       guard.canActivate(
@@ -79,6 +110,6 @@ describe('AuthGuard', () => {
         createContext({ headers: { authorization: 'Bearer token' } }),
       ),
     ).rejects.toThrow(UnauthorizedException);
-    expect(usersService.getById).not.toHaveBeenCalled();
+    expect(usersService.getSessionUser).not.toHaveBeenCalled();
   });
 });

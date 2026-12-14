@@ -7,9 +7,16 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
+  Header,
   Post,
   Put,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import {
+  profileNameSchema,
+  profilePasswordSchema,
+} from './schemas/joi.profile.schema';
 import { currentUserAlias } from '@/common/const/current-user-alias';
 import {
   GetUser,
@@ -53,6 +60,47 @@ export class UsersController {
     return transformUserToDto(user);
   }
 
+  @Patch('me')
+  async updateMe(
+    @GetUserContext() actor: UserContext,
+    @Body(new JoiValidationPipe(profileNameSchema)) data: { name: string },
+  ) {
+    return transformUserToDto(
+      await this.usersService.update(actor.userId, { name: data.name }),
+    );
+  }
+
+  @Post('me/password')
+  @HttpCode(204)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  async changePassword(
+    @GetUserContext() actor: UserContext,
+    @Body(new JoiValidationPipe(profilePasswordSchema))
+    data: { currentPassword: string; newPassword: string },
+  ) {
+    if (actor.authMethod !== 'password')
+      throw new ForbiddenException({ code: 'PASSWORD_SIGN_IN_REQUIRED' });
+    await this.usersService.changeOwnPassword(
+      actor.userId,
+      actor.webCredentialVersion,
+      data.currentPassword,
+      data.newPassword,
+    );
+  }
+
+  @Get(':id/password-setup')
+  @Roles(Role.Admin)
+  @Header('Cache-Control', 'private, no-store')
+  passwordSetup(@GetUserContext() actor: UserContext, @Param('id') id: string) {
+    this.assertOtherAccount(actor, id);
+    return this.usersService.passwordSetup(id);
+  }
+
+  private assertOtherAccount(actor: UserContext, id: string) {
+    if (actor.userId.toLowerCase() === id.toLowerCase())
+      throw new ForbiddenException({ code: 'SELF_RESET_FORBIDDEN' });
+  }
+
   @Get(':id')
   @Roles(Role.Admin, Role.Editor)
   async getOne(@Param('id') id: string): Promise<UserResponseDto> {
@@ -80,7 +128,10 @@ export class UsersController {
     @Body(new JoiValidationPipe(joiUpdateUserSchema)) updateData: UpdateUserDto,
   ): Promise<UserResponseDto> {
     await this.assertCanManageUser(actor, updateData, id);
-    const user = await this.usersService.update(id, updateData);
+    if (updateData.password !== undefined) this.assertOtherAccount(actor, id);
+    const user = actor.roles.includes(Role.Admin)
+      ? await this.usersService.update(id, updateData)
+      : await this.usersService.update(id, updateData, true);
     return transformUserToDto(user);
   }
 

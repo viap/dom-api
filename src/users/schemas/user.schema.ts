@@ -17,6 +17,9 @@ export class User {
   @Prop({ select: false })
   password: string;
 
+  @Prop({ select: false }) mustChangePassword?: boolean;
+  @Prop({ select: false }) webCredentialVersion?: number;
+
   @Prop({ required: true, default: [Role.User] })
   roles: Array<Role>;
 
@@ -50,6 +53,8 @@ export const userSchema = SchemaFactory.createForClass(User);
 userSchema.set('toJSON', {
   transform: function (_, ret) {
     delete ret.password;
+    delete ret.mustChangePassword;
+    delete ret.webCredentialVersion;
     delete ret.manualCreationKey;
     return ret;
   },

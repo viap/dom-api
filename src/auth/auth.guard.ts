@@ -49,16 +49,35 @@ export class AuthGuard implements CanActivate {
 
     // Roles come from the database, not the token, so role changes and
     // deleted accounts take effect before the token expires.
-    const user = await this.usersService.getById(payload.userId);
+    const user = await this.usersService.getSessionUser(payload.userId);
     if (!user) {
       throw new UnauthorizedException();
     }
 
+    const version = user.webCredentialVersion ?? 0;
+    const method = payload.authMethod;
+    const legacy =
+      method === undefined &&
+      payload.webCredentialVersion === undefined &&
+      version === 0;
+    const password =
+      method === 'password' &&
+      Number.isSafeInteger(payload.webCredentialVersion) &&
+      payload.webCredentialVersion >= 0 &&
+      payload.webCredentialVersion === version;
+    const telegram =
+      method === 'telegram' && payload.webCredentialVersion === undefined;
+    if (!telegram && (user.mustChangePassword || !(legacy || password)))
+      throw new UnauthorizedException();
     request.user = user;
     request.userContext = {
       userId: payload.userId,
       roles: user.roles,
       clientName: payload.clientName,
+      ...(method ? { authMethod: method } : {}),
+      ...(password
+        ? { webCredentialVersion: payload.webCredentialVersion }
+        : {}),
     };
     return true;
   }

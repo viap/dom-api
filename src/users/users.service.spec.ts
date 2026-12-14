@@ -38,6 +38,7 @@ describe('UsersService', () => {
             constructor: jest.fn().mockResolvedValue(mockUser),
             find: jest.fn(),
             findOne: jest.fn(),
+            findOneAndUpdate: jest.fn(),
             findByIdAndUpdate: jest.fn(),
             create: jest.fn(),
             exec: jest.fn(),
@@ -160,7 +161,7 @@ describe('UsersService', () => {
       await expect(
         service.getByAuthUser({ login: 'victim', password: 'wrong' }),
       ).resolves.toBeNull();
-      expect(model.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(model.findOneAndUpdate).not.toHaveBeenCalled();
     });
 
     it('assigns the telegram username as login after a valid password', async () => {
@@ -173,15 +174,25 @@ describe('UsersService', () => {
         exec: jest.fn().mockResolvedValue(null),
       });
 
+      (model.findOneAndUpdate as jest.Mock).mockReturnValue({
+        select: () => ({ exec: async () => ({ login: 'victim' }) }),
+      });
       const user = await service.getByAuthUser({
         login: 'Victim',
         password: 'right-password',
       });
 
       expect(user?.login).toBe('victim');
-      expect(model.findByIdAndUpdate).toHaveBeenCalledWith('user-id', {
-        login: 'victim',
-      });
+      expect(model.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: 'user-id',
+          login: null,
+          password: passwordHash,
+          webCredentialVersion: { $in: [0, null] },
+        },
+        { $set: { login: 'victim' } },
+        { returnDocument: 'after' },
+      );
     });
   });
 

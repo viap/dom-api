@@ -160,6 +160,9 @@ describe('AuthService', () => {
           telegram,
         ),
       ).resolves.toEqual({ auth_token: 'signed-token' });
+      expect(mockJwtService.signAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ authMethod: 'telegram' }),
+      );
     });
   });
 
@@ -187,5 +190,23 @@ describe('AuthService', () => {
     ).resolves.toEqual({
       auth_token: 'signed-token',
     });
+  });
+  it('refresh keeps a verified old version during a concurrent reset and never promotes legacy JWTs', async () => {
+    mockUsersService.getById.mockResolvedValue({
+      roles: ['user'],
+      webCredentialVersion: 5,
+    });
+    for (const claims of [
+      {},
+      { authMethod: 'password' as const, webCredentialVersion: 4 },
+      { authMethod: 'telegram' as const },
+    ]) {
+      await service.refreshToken({ userId: 'account', roles: [], ...claims });
+      expect(mockJwtService.signAsync).toHaveBeenLastCalledWith({
+        userId: 'account',
+        roles: ['user'],
+        ...claims,
+      });
+    }
   });
 });

@@ -48,6 +48,8 @@ import { Role } from '@/roles/enums/roles.enum';
 Never write deep relative imports like `../../../../common/utils/mongo-sanitizer`.
 
 ### Authentication & Authorization
+
+Password writes use a single conditional MongoDB update over the verified credential state. Preserve the signed authentication method and original credential version through refresh. Keep hashes, rotation flags and credential versions out of user DTOs.
 - Global AuthGuard and RolesGuard applied to all routes
 - JWT tokens with 1-day expiration
 - Telegram-based authentication supported
