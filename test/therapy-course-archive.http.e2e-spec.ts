@@ -9,6 +9,7 @@ import { CourseRecords, newId, oid } from '@/psychologists/course-records';
 import { TherapyRequestAnalyticsService } from '@/therapy-requests/therapy-request-analytics.service';
 import { apply, plan, ready, receipt } from '@/psychologists/course-migration';
 import { snapshot as rawSnapshot } from '@/psychologists/course-migration-snapshot';
+import { useLegacyCourseSchema } from '@/psychologists/course-runtime';
 import { SessionAdmission } from '@/psychologists/session-admission';
 import { PeopleModule } from '@/people/people.module';
 import { TestAppModule } from './test-app.module';
@@ -41,7 +42,7 @@ mongoDescribe('course archive over guarded HTTP', () => {
       ],
     }).compile();
     app = module.createNestApplication();
-    await app.init();
+    await app.listen(0, '127.0.0.1');
     connection = app.get(getConnectionToken());
     records = store(connection);
   });
@@ -83,6 +84,549 @@ mongoDescribe('course archive over guarded HTTP', () => {
       );
     return body ? req.send(body) : req;
   }
+  describe('bot admin website requests', () => {
+    const botClient = 'synthetic-telegram-client';
+    const previousClient = process.env.BOT_CLIENT_NAME;
+    const source = newId();
+    const list = '/therapy-requests';
+    const botAuth = (userId: string, clientName = botClient) =>
+      'Bearer ' +
+      app.get(JwtService).sign({ authMethod: 'telegram', userId, clientName });
+    const botGet = (url: string, userId = admin) =>
+      http(app.getHttpServer()).get(url).set('Authorization', botAuth(userId));
+
+    beforeEach(async () => {
+      process.env.BOT_CLIENT_NAME = botClient;
+      const applications = connection.db.collection('applications');
+      await applications.replaceOne(
+        { _id: oid(source) },
+        {
+          handoff: {
+            requestId: request,
+            psychologistId: owner,
+            revision: 2,
+            state: 'awaiting',
+          },
+        },
+        { upsert: true },
+      );
+      await records.requests.updateOne(
+        { _id: oid(request) },
+        {
+          $set: {
+            sourceApplicationId: oid(source),
+            websiteHandoff: { revision: 2, state: 'awaiting' },
+            handoffSnapshot: { description: marker },
+            descr: marker,
+            contacts: [{ network: 'telegram', username: marker }],
+          },
+        },
+      );
+    });
+    afterEach(() => {
+      if (previousClient === undefined) delete process.env.BOT_CLIENT_NAME;
+      else process.env.BOT_CLIENT_NAME = previousClient;
+    });
+    const rows = async (filter: string, user = admin) => {
+      const result = await botGet(list + '?' + filter, user).expect(200);
+      expect(result.headers['x-total-count']).toBe(String(result.body.length));
+      return result.body;
+    };
+    const linkedRoute = list + '/linked/' + request;
+    const selection = { owner, revision: 2 };
+    async function accept() {
+      await http(app.getHttpServer())
+        .post(linkedRoute)
+        .set('Authorization', botAuth(ownerUser))
+        .send({ ...selection, action: 'accept' })
+        .expect(200, 'true');
+    }
+    const known = {
+      _id: request,
+      name: 'Synthetic applicant',
+      createdAt: expect.any(String),
+      psychologist: { _id: owner },
+    };
+    const noPrivateState = (detail: object) => {
+      for (const field of [
+        'handoffSelection',
+        'history',
+        'archive',
+        'resumeTransition',
+        'handoffSnapshot',
+        'sourceApplicationId',
+      ])
+        expect(detail).not.toHaveProperty(field);
+    };
+
+    describe.each([false, true])('legacy=%s', (legacy) => {
+      beforeEach(() => useLegacyCourseSchema(legacy));
+      afterEach(() => useLegacyCourseSchema(false));
+
+      it.each([false, true])(
+        'opens the same ID before and after acceptance, admin with psychologist role=%s',
+        async (dual) => {
+          if (dual) {
+            await records.users.updateOne(
+              { _id: oid(admin) },
+              { $set: { roles: ['admin', 'psychologist'] } },
+            );
+            await records.profiles.insertOne({
+              _id: oid(newId()),
+              user: oid(admin),
+              clients: [],
+            });
+          }
+          expect(await rows('accepted=false')).toEqual([
+            {
+              ...known,
+              accepted: false,
+              status: 'pending',
+              allowedActions: [],
+              clientEntryId: null,
+            },
+          ]);
+          expect(await rows('accepted=true')).toEqual([]);
+          const pending = (await botGet(route).expect(200)).body;
+          expect(pending).toMatchObject({
+            ...known,
+            accepted: false,
+            status: 'pending',
+            allowedActions: [],
+            therapyRequestId: request,
+            psychologistId: owner,
+            clientEntryId: null,
+            expectedVersion: expect.stringMatching(/^[a-f0-9]{64}$/),
+            descr: marker,
+          });
+          noPrivateState(pending);
+          expect(
+            (await botGet(list + '/psychologist/' + owner).expect(200)).body,
+          ).toEqual([]);
+          const personal = (
+            await botGet(list + '/psychologist/me', ownerUser).expect(200)
+          ).body;
+          expect(personal).toMatchObject([
+            { _id: request, handoffSelection: selection },
+          ]);
+          const personalDetail = await botGet(linkedRoute, ownerUser)
+            .query(selection)
+            .expect(200);
+          expect(personalDetail.body.handoffSelection).toEqual(selection);
+          await botGet(linkedRoute, ownerUser)
+            .query({ owner, revision: 1 })
+            .expect(409);
+          if (dual) await botGet(linkedRoute).query(selection).expect(409);
+          await accept();
+          expect(await rows('accepted=false')).toEqual([]);
+          const accepted = await rows('accepted=true');
+          expect(accepted).toHaveLength(1);
+          const entry = legacy ? null : expect.stringMatching(/^[a-f0-9]{24}$/);
+          expect(accepted[0]).toEqual({
+            ...known,
+            status: 'accepted',
+            accepted: true,
+            clientEntryId: entry,
+            allowedActions: legacy ? [] : ['archive'],
+            ...(!legacy && { expectedVersion: expect.any(String) }),
+          });
+          const detail = (await botGet(route).expect(200)).body;
+          expect(detail).toMatchObject({
+            ...accepted[0],
+            therapyRequestId: request,
+            psychologistId: owner,
+            expectedVersion: legacy
+              ? expect.any(String)
+              : accepted[0].expectedVersion,
+          });
+          expect(detail).not.toHaveProperty('handoffSelection');
+          if (legacy) {
+            noPrivateState(detail);
+            expect(await rows('status=archived')).toEqual([]);
+            return;
+          }
+          await call('post', route + '/archive', admin, {
+            expectedVersion: detail.expectedVersion,
+            comment: marker,
+          }).expect(200);
+          expect(await rows('accepted=true')).toEqual([]);
+          expect(await rows('accepted=false')).toEqual([]);
+          const archived = await rows('status=archived');
+          expect(archived).toEqual([
+            {
+              ...accepted[0],
+              status: 'archived',
+              allowedActions: ['restore'],
+              expectedVersion: expect.any(String),
+            },
+          ]);
+          const card = (await botGet(route).expect(200)).body;
+          expect(card).toMatchObject({
+            ...archived[0],
+            history: [{ comment: marker }],
+            archive: { comment: marker },
+          });
+          await call('post', route + '/restore', admin, {
+            expectedVersion: card.expectedVersion,
+          }).expect(200);
+          expect(await rows('accepted=true')).toMatchObject([{ _id: request }]);
+        },
+      );
+
+      it.each([
+        ['missing', false],
+        ['missing', true],
+        ['revision', false],
+        ['revision', true],
+        ['requestId', true],
+        ['reservation', true],
+        ['malformed reservation', true],
+      ] as const)(
+        'keeps a %s application link readable, accepted=%s',
+        async (problem, accepted) => {
+          if (accepted) await accept();
+          const applications = connection.db.collection('applications');
+          if (problem === 'missing')
+            await applications.deleteOne({ _id: oid(source) });
+          else if (problem === 'revision')
+            await applications.updateOne(
+              { _id: oid(source) },
+              { $inc: { 'handoff.revision': 1 } },
+            );
+          else
+            await applications.updateOne(
+              { _id: oid(source) },
+              {
+                $set:
+                  problem === 'requestId'
+                    ? { 'handoff.requestId': newId() }
+                    : {
+                        reservation:
+                          problem === 'reservation'
+                            ? { kind: 'redirect' }
+                            : 'invalid',
+                      },
+              },
+            );
+          for (const dual of [false, true]) {
+            if (dual) {
+              await records.users.updateOne(
+                { _id: oid(admin) },
+                { $set: { roles: ['admin', 'psychologist'] } },
+              );
+              await records.profiles.insertOne({
+                _id: oid(newId()),
+                user: oid(admin),
+                clients: [],
+              });
+            }
+            const result = await rows('accepted=' + accepted);
+            expect(result).toMatchObject([
+              { ...known, accepted, status: accepted ? 'accepted' : 'pending' },
+            ]);
+            expect(result[0]).not.toHaveProperty('caseCode');
+            expect(result[0].allowedActions).toEqual([]);
+            expect(result[0]).not.toHaveProperty('expectedVersion');
+            expect(JSON.stringify(result)).not.toContain(marker);
+            const card = (await botGet(route).expect(200)).body;
+            expect(card).toMatchObject({
+              ...known,
+              status: result[0].status,
+              accepted,
+              clientEntryId: result[0].clientEntryId,
+              caseCode: 'REQUEST_LINK_INVALID',
+              allowedActions: [],
+              descr: marker,
+            });
+            noPrivateState(card);
+            expect(card).not.toHaveProperty('expectedVersion');
+          }
+          await records.requests.deleteOne({ _id: oid(request) });
+          await botGet(route).expect(404);
+        },
+      );
+
+      it('keeps populated ordinary details out of the list and available on the card', async () => {
+        await records.requests.updateOne(
+          { _id: oid(request) },
+          {
+            $unset: { sourceApplicationId: '', websiteHandoff: '' },
+            $set: { analyticsReviewRequired: false },
+          },
+        );
+        const [row] = await rows('accepted=false');
+        expect(row).toMatchObject(known);
+        expect(row.psychologist).toEqual({ _id: owner });
+        expect(row).not.toHaveProperty('user');
+        expect(JSON.stringify(row)).not.toContain(marker);
+        const card = (await botGet(route).expect(200)).body;
+        expect(card).toMatchObject({
+          ...known,
+          user: { _id: client, name: 'Synthetic client' },
+          psychologist: {
+            _id: owner,
+            user: { _id: ownerUser, name: 'Synthetic owner' },
+          },
+          analyticsReviewRequired: false,
+          therapyRequestId: request,
+          psychologistId: owner,
+          clientEntryId: null,
+          status: 'pending',
+          allowedActions: legacy ? [] : ['archive'],
+          expectedVersion: expect.any(String),
+        });
+        if (legacy) noPrivateState(card);
+      });
+
+      it('keeps ordinary rows and missing names consistent with the card', async () => {
+        const id = newId();
+        await records.requests.insertOne({
+          _id: oid(id),
+          name: 17,
+          createdAt: new Date(),
+        });
+        const result = await rows('accepted=false');
+        expect(result).toHaveLength(2);
+        const ordinary = result.find((row) => row._id === id);
+        expect(ordinary).toMatchObject({
+          name: 'Без имени',
+          accepted: false,
+          status: 'pending',
+        });
+        const card = (await botGet(list + '/' + id).expect(200)).body;
+        expect(card).toMatchObject({
+          _id: id,
+          name: '',
+          accepted: false,
+          status: 'pending',
+          psychologistId: null,
+          clientEntryId: null,
+          therapyRequestId: id,
+          allowedActions: legacy ? [] : ['archive'],
+          expectedVersion: legacy
+            ? expect.any(String)
+            : ordinary.expectedVersion,
+        });
+        expect((await records.requests.findOne({ _id: oid(id) })).name).toBe(
+          17,
+        );
+      });
+
+      it('classifies only stored true as accepted and excludes archived rows', async () => {
+        await records.requests.updateOne(
+          { _id: oid(request) },
+          {
+            $unset: { accepted: '', psychologist: '', name: '' },
+            $set: { 'websiteHandoff.state': 'revoked' },
+          },
+        );
+        const invalid = ['true', 1, [true], null].map((accepted, index) => ({
+          _id: oid(newId()),
+          name: index,
+          accepted,
+          sourceApplicationId: oid(newId()),
+        }));
+        await records.requests.insertMany([
+          ...invalid,
+          { _id: oid(newId()), status: 'archived', accepted: false },
+        ]);
+        const result = await rows('accepted=false');
+        expect(result.map((row) => row._id).sort()).toEqual(
+          [request, ...invalid.map((r) => String(r._id))].sort(),
+        );
+        expect(await rows('accepted=true')).toEqual([]);
+        for (const row of result) {
+          expect(row).toMatchObject({
+            accepted: false,
+            status: 'pending',
+            psychologist: null,
+            name: 'Без имени',
+          });
+          expect(
+            (await botGet(list + '/' + row._id).expect(200)).body,
+          ).toMatchObject(row);
+        }
+        expect((await botGet(route).expect(200)).body).toMatchObject({
+          psychologistId: null,
+          clientEntryId: null,
+        });
+        expect(
+          await records.requests.findOne({ _id: oid(request) }),
+        ).not.toHaveProperty('name');
+      });
+    });
+    describe.each([false, true])('accepted pair linked=%s', (linked) => {
+      it.each(['OWNER_USER_MISSING', 'CLIENT_USER_MISSING'])(
+        'keeps the row read-only for %s',
+        async (code) => {
+          await accept();
+          if (!linked)
+            await records.requests.updateOne(
+              { _id: oid(request) },
+              { $unset: { sourceApplicationId: '', websiteHandoff: '' } },
+            );
+          const profile = await records.profiles.findOne({ _id: oid(owner) });
+          const user =
+            code === 'OWNER_USER_MISSING'
+              ? profile.user
+              : profile.clients[0].user;
+          expect(
+            (await records.users.deleteOne({ _id: oid(String(user)) }))
+              .deletedCount,
+          ).toBe(1);
+          const result = await rows('accepted=true');
+          expect(result).toHaveLength(1);
+          const card = (await botGet(route).expect(200)).body;
+          expect(card).toMatchObject({
+            _id: request,
+            accepted: true,
+            caseCode: linked ? 'REQUEST_LINK_INVALID' : code,
+            allowedActions: [],
+          });
+          expect(card).not.toHaveProperty('expectedVersion');
+          expect(result[0]).toMatchObject({
+            _id: request,
+            accepted: true,
+            allowedActions: [],
+          });
+          if (linked) expect(result[0]).not.toHaveProperty('caseCode');
+          else expect(result[0].caseCode).toBe(code);
+          expect(result[0]).not.toHaveProperty('expectedVersion');
+        },
+      );
+    });
+    it.each([
+      'OWNER_USER_MISSING',
+      'CLIENT_USER_MISSING',
+      'ENTRY_ID_NOT_UNIQUE',
+      'ENTRY_ID_INVALID',
+      'REVERSE_MISMATCH',
+    ])(
+      'matches the card diagnosis %s even with a broken reverse link',
+      async (code) => {
+        await accept();
+        await records.requests.updateOne(
+          { _id: oid(request) },
+          {
+            $unset: { sourceApplicationId: '', websiteHandoff: '' },
+            $set: { clientEntryId: newId() },
+          },
+        );
+        const profile = await records.profiles.findOne({ _id: oid(owner) });
+        const entry = profile.clients[0];
+        if (code === 'OWNER_USER_MISSING' || code === 'ENTRY_ID_NOT_UNIQUE')
+          await records.profiles.insertOne({
+            _id: oid(newId()),
+            user: oid(other),
+            clients: [manual({ clientEntryId: entry.clientEntryId })],
+          });
+        if (code === 'OWNER_USER_MISSING' || code === 'CLIENT_USER_MISSING')
+          await records.users.deleteOne({
+            _id:
+              code === 'OWNER_USER_MISSING'
+                ? oid(ownerUser)
+                : oid(String(entry.user)),
+          });
+        if (code === 'ENTRY_ID_INVALID')
+          await records.profiles.updateOne(
+            { _id: oid(owner) },
+            { $unset: { 'clients.0.clientEntryId': '' } },
+          );
+        const card = (await botGet(route).expect(200)).body;
+        expect(card).toMatchObject({
+          _id: request,
+          caseCode: code,
+          allowedActions: [],
+        });
+        const result = await rows('accepted=true');
+        expect(result).toMatchObject([
+          { _id: request, caseCode: card.caseCode, allowedActions: [] },
+        ]);
+        expect(result[0]).not.toHaveProperty('expectedVersion');
+      },
+    );
+    it('withholds commands for invalid ordinary requests without hiding them', async () => {
+      const missingProfile = newId(),
+        missingUser = newId();
+      await records.profiles.insertOne({
+        _id: oid(missingUser),
+        user: oid(newId()),
+        clients: [],
+      });
+      const cases = [
+        { fields: { accepted: 1 }, code: 'REQUEST_STATE_INVALID' },
+        { fields: { clientEntryId: 'invalid' }, code: 'PENDING_HAS_LINK' },
+        {
+          fields: { psychologist: oid(missingProfile) },
+          code: 'OWNER_MISSING',
+        },
+        { fields: { psychologist: oid(missingUser) }, code: 'OWNER_MISSING' },
+      ].map((value) => ({ ...value, id: newId() }));
+      await records.requests.insertMany(
+        cases.map(({ fields, id }) => ({ _id: oid(id), ...fields })),
+      );
+      const result = await rows('accepted=false');
+      for (const { id, code } of cases) {
+        const row = result.find((item) => item._id === id);
+        expect(row).toMatchObject({
+          accepted: false,
+          status: 'pending',
+          allowedActions: [],
+          caseCode: code,
+        });
+        expect(row).not.toHaveProperty('expectedVersion');
+        const card = (await botGet(list + '/' + id).expect(200)).body;
+        expect(card).toMatchObject({
+          _id: id,
+          accepted: false,
+          status: 'pending',
+          allowedActions: [],
+          caseCode: code,
+        });
+        expect(card.psychologist?._id).toBe(row.psychologist?._id);
+        expect(card).not.toHaveProperty('expectedVersion');
+      }
+    });
+    it('does not extend the exception to the editor, foreign psychologist or a former admin', async () => {
+      expect(await rows('accepted=false', editor)).toEqual([]);
+      await botGet(route, editor).expect(409);
+      await records.profiles.insertOne({
+        _id: oid(newId()),
+        user: oid(other),
+        clients: [],
+      });
+      await botGet(route, other).expect(403);
+      await botGet(list, other).expect(403);
+      await botGet(linkedRoute, other).query(selection).expect(409);
+      await connection.db
+        .collection('applications')
+        .deleteOne({ _id: oid(source) });
+      await call('get', route, admin).expect(404);
+      expect((await call('get', list, admin).expect(200)).body).toEqual([]);
+      const api = http(app.getHttpServer());
+      for (const clientName of ['', 'other-client']) {
+        const token = botAuth(admin, clientName);
+        await api.get(route).set('Authorization', token).expect(404);
+        await api.get(list).set('Authorization', token).expect(200, []);
+      }
+      const token = botAuth(admin);
+      const visible = await api
+        .get(list + '?accepted=false')
+        .set('Authorization', token)
+        .expect(200);
+      expect(visible.body).toMatchObject([{ _id: request }]);
+      await records.users.updateOne(
+        { _id: oid(admin) },
+        { $set: { roles: ['editor'] } },
+      );
+      await api.get(route).set('Authorization', token).expect(409);
+      await records.users.updateOne(
+        { _id: oid(admin) },
+        { $set: { roles: ['user'] } },
+      );
+      await api.get(route).set('Authorization', token).expect(403);
+    });
+  });
   async function version(url = route, user = ownerUser) {
     return (await call('get', url, user).expect(200)).body
       .expectedVersion as string;
