@@ -6,11 +6,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, mongo, Types } from 'mongoose';
 import {
   CourseRecords,
   conflict,
   idCollation,
+  oid,
   rawId,
   refs,
 } from '@/psychologists/course-records';
@@ -81,6 +82,65 @@ const submodels = [
   },
 ];
 
+type RequestActor = CourseActor & { clientName?: string };
+
+function isBotAdmin(actor: RequestActor) {
+  return (
+    !!actor.clientName &&
+    actor.clientName === process.env.BOT_CLIENT_NAME &&
+    actor.roles.includes(Role.Admin)
+  );
+}
+
+// Read persisted values before Mongoose can coerce a name or a Boolean.
+function botRequestRow(
+  request: mongo.WithId<mongo.Document>,
+  missingName = 'Без имени',
+) {
+  const owner = rawId(request.psychologist);
+  const accepted = request.accepted === true;
+  return {
+    _id: String(request._id),
+    name:
+      typeof request.name === 'string' && request.name.trim()
+        ? request.name
+        : missingName,
+    createdAt: request.createdAt,
+    accepted,
+    status:
+      request.status === 'archived'
+        ? 'archived'
+        : accepted
+        ? 'accepted'
+        : 'pending',
+    psychologist: owner ? { _id: owner } : null,
+    clientEntryId: rawId(request.clientEntryId),
+  };
+}
+
+// A version on the card is required by the bot validator. The list omits
+// it for read-only rows, so no command can be selected.
+function readOnlyBotSelection(
+  row: ReturnType<typeof botRequestRow>,
+  revision: number,
+) {
+  const psychologistId = row.psychologist?._id ?? null;
+  return {
+    status: row.status,
+    clientEntryId: row.clientEntryId,
+    therapyRequestId: row._id,
+    psychologistId,
+    allowedActions: [],
+    expectedVersion: courseVersion(
+      row.accepted ? 'pair' : 'pending',
+      psychologistId,
+      row._id,
+      row.clientEntryId,
+      revision,
+    ),
+  };
+}
+
 @Injectable()
 export class TherapyRequestsService {
   private readonly logger = new Logger(TherapyRequestsService.name);
@@ -100,8 +160,21 @@ export class TherapyRequestsService {
     return new CourseArchive(new CourseRecords(this.therapyRequestModel.db.db));
   }
 
-  async detail(id: string, actor: CourseActor & { clientName?: string }) {
-    const linked = await this.handoffs.linkedRequest(id);
+  async detail(id: string, actor: RequestActor) {
+    let ordinary: ReturnType<typeof botRequestRow> | undefined;
+    if (isBotAdmin(actor)) {
+      const validId = validateObjectId(id);
+      if (!validId) throw new NotFoundException();
+      const records = new CourseRecords(this.therapyRequestModel.db.db);
+      const request = await records.requests.findOne({ _id: oid(validId) });
+      if (!request) throw new NotFoundException();
+      if (request.sourceApplicationId instanceof Types.ObjectId)
+        return this.botAdminLinkedDetail(request, actor);
+      // The edit form resubmits nonempty defaults. Keep the display label
+      // out of editable details, including for older bot versions.
+      ordinary = botRequestRow(request, '');
+    }
+    const linked = ordinary ? null : await this.handoffs.linkedRequest(id);
     if (linked) {
       if (
         (actor.clientName &&
@@ -116,9 +189,19 @@ export class TherapyRequestsService {
       await this.handoffs.visibleLinked(linked, actor);
     }
     const doc = await this.getById(id);
-    if (isLegacyCourseSchema()) return doc;
+    const legacy = isLegacyCourseSchema();
+    if (legacy && !ordinary) return doc;
     if (!doc) throw new NotFoundException();
-    const base = doc.toObject();
+    const base = {
+      ...doc.toObject(),
+      ...(ordinary && {
+        accepted: ordinary.accepted,
+        name: ordinary.name,
+        psychologist: doc.psychologist ?? ordinary.psychologist,
+      }),
+    };
+    if (legacy && ordinary)
+      return { ...base, ...readOnlyBotSelection(ordinary, doc.courseRevision) };
     try {
       return {
         ...base,
@@ -139,7 +222,7 @@ export class TherapyRequestsService {
         status:
           doc.status === 'archived'
             ? 'archived'
-            : doc.accepted
+            : base.accepted
             ? 'accepted'
             : 'pending',
         allowedActions:
@@ -152,6 +235,51 @@ export class TherapyRequestsService {
         caseCode: (error.getResponse() as { code: string }).code,
       };
     }
+  }
+
+  private async botAdminLinkedDetail(
+    request: mongo.WithId<mongo.Document>,
+    actor: CourseActor,
+  ) {
+    const row = botRequestRow(request);
+    const base = {
+      ...row,
+      updatedAt: request.updatedAt,
+      descr: request.descr,
+      contacts: request.contacts ?? [],
+      clientGender: request.clientGender,
+      requestCategory: request.requestCategory,
+    };
+    const restricted = {
+      ...base,
+      caseCode: 'REQUEST_LINK_INVALID',
+      allowedActions: [],
+    };
+    try {
+      await this.handoffs.visibleLinked(request, actor);
+    } catch (error) {
+      if (
+        error instanceof ConflictException ||
+        error instanceof NotFoundException
+      )
+        return restricted;
+      throw error;
+    }
+    if (row.accepted && request.websiteHandoff?.state !== 'accepted')
+      return restricted;
+    if (!isLegacyCourseSchema() && row.accepted) {
+      try {
+        const course = await this.archive().detail(
+          { requestId: row._id },
+          actor,
+        );
+        return { ...base, ...course };
+      } catch (error) {
+        if (error instanceof ConflictException) return restricted;
+        throw error;
+      }
+    }
+    return { ...base, ...readOnlyBotSelection(row, request.courseRevision) };
   }
 
   async linkedDetail(
@@ -255,8 +383,230 @@ export class TherapyRequestsService {
     }
   }
 
+  // Only an accepted website pair can receive a version. Read the minimal
+  // link metadata in bulk for that decision. Never filter the queue by it:
+  // visibleLinked checks the selected card again and owns the warning.
+  private async currentBotPairs(
+    records: CourseRecords,
+    requests: mongo.WithId<mongo.Document>[],
+  ) {
+    const pairs = requests.filter(
+      (r) =>
+        r.sourceApplicationId instanceof Types.ObjectId &&
+        r.accepted === true &&
+        r.websiteHandoff?.state === 'accepted' &&
+        !r.acceptancePending,
+    );
+    const current = new Set<string>();
+    if (!pairs.length) return current;
+    const applications = await records.db
+      .collection('applications')
+      .find(
+        { _id: { $in: pairs.map((r) => r.sourceApplicationId) } },
+        {
+          projection: {
+            'handoff.requestId': 1,
+            'handoff.revision': 1,
+            blocked: {
+              $cond: [
+                '$reservation',
+                { $ne: ['$reservation.kind', 'accept'] },
+                false,
+              ],
+            },
+          },
+        },
+      )
+      .toArray();
+    const bySource = new Map(applications.map((app) => [String(app._id), app]));
+    for (const pair of pairs) {
+      const app = bySource.get(String(pair.sourceApplicationId));
+      if (
+        app?.handoff?.requestId === String(pair._id) &&
+        app.handoff.revision === pair.websiteHandoff.revision &&
+        !app.blocked
+      ) {
+        current.add(String(pair._id));
+      }
+    }
+    return current;
+  }
+
+  // Read the forward link from the profile. A broken request.clientEntryId
+  // must not change which client is checked or the diagnosis on the card.
+  private async botCourseCases(
+    records: CourseRecords,
+    requests: mongo.WithId<mongo.Document>[],
+  ) {
+    const ownerIds = new Set<string>(),
+      acceptedIds = new Set<string>();
+    for (const request of requests) {
+      if (request.accepted === true) acceptedIds.add(String(request._id));
+      else if (request.sourceApplicationId instanceof Types.ObjectId) continue;
+      const owner = rawId(request.psychologist);
+      if (owner) ownerIds.add(owner);
+    }
+    const owners = new Map<string, string>();
+    const entries = new Map<string, { id: string; user: string }>();
+    if (ownerIds.size) {
+      const profiles = await records.profiles
+        .find(
+          { _id: { $in: [...ownerIds].map(oid) } },
+          {
+            projection: {
+              user: 1,
+              ...(acceptedIds.size && {
+                'clients.therapyRequest': 1,
+                'clients.clientEntryId': 1,
+                'clients.user': 1,
+              }),
+            },
+          },
+        )
+        .toArray();
+      for (const profile of profiles) {
+        owners.set(String(profile._id), rawId(profile.user));
+        if (!Array.isArray(profile.clients)) continue;
+        for (const entry of profile.clients) {
+          const id = rawId(entry?.therapyRequest);
+          if (acceptedIds.has(id))
+            entries.set(id, {
+              id: rawId(entry.clientEntryId),
+              user: rawId(entry.user),
+            });
+        }
+      }
+    }
+    const clients = [...entries.values()];
+    const users = new Set(
+      [...owners.values(), ...clients.map((entry) => entry.user)].filter(
+        Boolean,
+      ),
+    );
+    const [counts, existingUsers] = await Promise.all([
+      records.listLinkCounts(
+        requests.map((r) => rawId(r._id)),
+        clients.map((entry) => entry.id),
+        requests
+          .filter((r) => r.accepted !== true && !r.acceptancePending)
+          .map((r) => rawId(r._id))
+          .filter(Boolean),
+      ),
+      users.size
+        ? records.users.distinct('_id', { _id: { $in: [...users].map(oid) } })
+        : [],
+    ]);
+    const existing = new Set(existingUsers.map(String));
+    return (
+      request: mongo.WithId<mongo.Document>,
+      row: ReturnType<typeof botRequestRow>,
+    ) => {
+      if (request.accepted != null && typeof request.accepted !== 'boolean')
+        return 'REQUEST_STATE_INVALID';
+      const owner = row.psychologist?._id ?? null;
+      const link = counts.requestCase(
+        row._id,
+        row.clientEntryId,
+        owner,
+        row.accepted,
+      );
+      const hasOwner = existing.has(owners.get(owner));
+      if (!row.accepted) {
+        if (request.clientEntryId != null) return 'PENDING_HAS_LINK';
+        return (
+          link ??
+          (request.psychologist != null && !hasOwner ? 'OWNER_MISSING' : null)
+        );
+      }
+      // Match checkPair/checkEntry order even when multiple links are bad.
+      if (link && link !== 'REVERSE_MISMATCH' && link !== 'ENTRY_ID_NOT_UNIQUE')
+        return link;
+      if (!hasOwner) return 'OWNER_USER_MISSING';
+      const entry = entries.get(row._id);
+      return (
+        counts.entryCase(entry?.id, false) ??
+        (existing.has(entry?.user) ? link : 'CLIENT_USER_MISSING')
+      );
+    };
+  }
+
+  private async botAdminList(
+    archived: boolean,
+    filters: TherapyRequestFilters,
+  ) {
+    const { accepted } = safeFindParams(filters);
+    // Query equality also matches arrays containing true. Expression equality
+    // compares the stored value itself, including missing and non-boolean data.
+    const records = new CourseRecords(this.therapyRequestModel.db.db);
+    const requests = await records.requests
+      .find(
+        {
+          status: archived ? 'archived' : { $ne: 'archived' },
+          ...(typeof accepted === 'boolean' && {
+            $expr: { [accepted ? '$eq' : '$ne']: ['$accepted', true] },
+          }),
+        },
+        {
+          projection: {
+            name: 1,
+            createdAt: 1,
+            accepted: 1,
+            status: 1,
+            psychologist: 1,
+            clientEntryId: 1,
+            courseRevision: 1,
+            acceptancePending: 1,
+            sourceApplicationId: 1,
+            'websiteHandoff.state': 1,
+            'websiteHandoff.revision': 1,
+          },
+        },
+      )
+      .toArray();
+    if (isLegacyCourseSchema())
+      return requests.map((request) => ({
+        ...botRequestRow(request),
+        allowedActions: [],
+      }));
+    const [currentPairs, courseCase] = await Promise.all([
+      this.currentBotPairs(records, requests),
+      this.botCourseCases(records, requests),
+    ]);
+    return requests.map((request) => {
+      const row = botRequestRow(request);
+      const linked = request.sourceApplicationId instanceof Types.ObjectId;
+      const owner = row.psychologist?._id ?? null;
+      if (linked && !currentPairs.has(row._id))
+        return { ...row, allowedActions: [] };
+      if (request.acceptancePending)
+        return {
+          ...row,
+          acceptancePending: true,
+          allowedActions: ['continueAcceptance'],
+        };
+      const broken = courseCase(request, row);
+      if (broken)
+        return {
+          ...row,
+          ...(!linked && { caseCode: broken }),
+          allowedActions: [],
+        };
+      return {
+        ...row,
+        allowedActions: [archived ? 'restore' : 'archive'],
+        expectedVersion: courseVersion(
+          row.accepted ? 'pair' : 'pending',
+          owner,
+          row._id,
+          row.clientEntryId,
+          request.courseRevision,
+        ),
+      };
+    });
+  }
+
   async list(
-    actor: CourseActor & { clientName?: string },
+    actor: RequestActor,
     archived: boolean,
     filters: TherapyRequestFilters,
     owner?: string,
@@ -264,6 +614,8 @@ export class TherapyRequestsService {
     if (owner && !rawId(owner)) return [];
     const legacy = isLegacyCourseSchema();
     if (legacy && archived) return [];
+    if (!owner && isBotAdmin(actor))
+      return this.botAdminList(archived, filters);
     const params = legacy
       ? filters
       : { ...filters, status: archived ? 'archived' : 'open' };
