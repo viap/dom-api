@@ -2,6 +2,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getModelToken } from '@nestjs/mongoose';
 import { Test, TestingModule } from '@nestjs/testing';
 import { imageSize } from 'image-size';
+import { Types } from 'mongoose';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { copyFile, mkdir, unlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -75,6 +76,7 @@ describe('MediaService', () => {
   ]);
 
   const createFindChain = (result: unknown) => ({
+    select: jest.fn().mockReturnThis(),
     sort: jest.fn().mockReturnThis(),
     skip: jest.fn().mockReturnThis(),
     limit: jest.fn().mockReturnThis(),
@@ -99,6 +101,7 @@ describe('MediaService', () => {
       return instance;
     }),
     {
+      exists: jest.fn(),
       find: jest.fn(),
       findOne: jest.fn(),
       findById: jest.fn(),
@@ -190,6 +193,87 @@ describe('MediaService', () => {
     });
     mockPartnerModel.updateMany.mockReturnValue({
       exec: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
+    });
+  });
+
+  describe('findAdminUsages', () => {
+    beforeEach(() => {
+      mockMediaModel.exists.mockResolvedValue({ _id: uploadedMediaId });
+      for (const model of [
+        mockPageModel,
+        mockDomainEventModel,
+        mockPersonModel,
+        mockPartnerModel,
+      ]) {
+        model.find.mockReturnValue(createFindChain([]));
+      }
+    });
+
+    it('keeps hidden, repeated gallery positions inside a CTA button', async () => {
+      const image = { mediaId: uploadedMediaId };
+      const gallery = { type: 'gallery', items: [image, image] };
+      const cta = { type: 'cta', buttons: [{ type: 'block', block: gallery }] };
+      const group = { type: 'group', isVisible: false, blocks: [cta] };
+      mockPageModel.find.mockReturnValueOnce(
+        createFindChain([
+          {
+            _id: new Types.ObjectId(),
+            title: 'Hall',
+            status: 'draft',
+            blocks: [group],
+          },
+        ]),
+      );
+
+      const { owners, nextCursor } = await service.findAdminUsages(
+        uploadedMediaId,
+      );
+      expect(nextCursor).toBeNull();
+      expect(owners).toHaveLength(1);
+      expect(owners[0].placements).toEqual(
+        [1, 2].map((position) => ({
+          hidden: true,
+          manualCleanup: true,
+          segments: [
+            { type: 'group', position: 1 },
+            { type: 'cta', position: 1 },
+            { type: 'button', position: 1 },
+            { type: 'gallery', position: 1 },
+            { type: 'image', position },
+          ],
+        })),
+      );
+    });
+
+    it('only offers another page for a real placement beyond a full page', async () => {
+      const media = { mediaId: uploadedMediaId };
+      const pages = Array.from({ length: 20 }, () => ({
+        _id: new Types.ObjectId(),
+        title: 'Page',
+        status: 'draft',
+        blocks: [{ type: 'richText', media }],
+      }));
+      const button = { type: 'block', block: { type: 'richText', media } };
+      const shadowed = {
+        _id: new Types.ObjectId(),
+        blocks: [{ type: 'hero', items: [{ buttons: [], button }] }],
+      };
+      const firstPage = () => {
+        mockPageModel.find.mockReturnValueOnce(
+          createFindChain([...pages, shadowed]),
+        );
+        return service.findAdminUsages(uploadedMediaId);
+      };
+
+      expect((await firstPage()).nextCursor).toBeNull();
+      mockPersonModel.find.mockReturnValueOnce(
+        createFindChain([
+          { _id: new Types.ObjectId(), fullName: 'Person', isPublished: false },
+        ]),
+      );
+      const { owners, nextCursor } = await firstPage();
+      expect(owners).toHaveLength(20);
+      expect(nextCursor).toBe(`${uploadedMediaId}:page:${pages[19]._id}`);
     });
   });
 

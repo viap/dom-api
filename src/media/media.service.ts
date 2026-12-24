@@ -40,9 +40,12 @@ import { Person, PersonDocument } from '@/people/schemas/person.schema';
 import { CreateMediaDto } from './dto/create-media.dto';
 import { UpdateMediaDto } from './dto/update-media.dto';
 import { UploadMediaDto } from './dto/upload-media.dto';
+import { MediaErrorMessage } from './enums/media-error-message.enum';
 import { MediaKind } from './enums/media-kind.enum';
+import { readMediaUsages } from './media-usages';
 import { Media, MediaDocument } from './schemas/media.schema';
 import { MediaAdminQueryParams } from './types/admin-query-params.interface';
+import { MediaUsageCursor } from './types/media-usage.interface';
 import { MediaQueryParams } from './types/query-params.interface';
 import { UploadedMediaFile } from './types/uploaded-media-file.interface';
 
@@ -164,6 +167,30 @@ export class MediaService {
       .exec();
   }
 
+  async findAdminUsages(id: string, cursor?: MediaUsageCursor) {
+    const mediaId = validateObjectId(id)?.toLowerCase();
+    if (!mediaId || !(await this.mediaModel.exists({ _id: mediaId }))) {
+      throw new NotFoundException({
+        statusCode: 404,
+        code: 'MEDIA_NOT_FOUND',
+        message: MediaErrorMessage.NotFound,
+      });
+    }
+    if (cursor && cursor.mediaId !== mediaId) {
+      throw new BadRequestException(MediaErrorMessage.CursorMismatch);
+    }
+    return readMediaUsages(
+      {
+        page: this.pageModel,
+        event: this.domainEventModel,
+        person: this.personModel,
+        partner: this.partnerModel,
+      },
+      mediaId,
+      cursor,
+    );
+  }
+
   async findAllAdmin(
     queryParams: MediaAdminQueryParams = {},
   ): Promise<MediaDocument[]> {
@@ -232,7 +259,7 @@ export class MediaService {
       .lean()
       .exec();
     if (!media) {
-      throw new NotFoundException('Media not found');
+      throw new NotFoundException(MediaErrorMessage.NotFound);
     }
 
     return media as MediaDocument;
@@ -398,7 +425,7 @@ export class MediaService {
       .lean()
       .exec();
     if (!media) {
-      throw new NotFoundException('Media not found');
+      throw new NotFoundException(MediaErrorMessage.NotFound);
     }
 
     return media as MediaDocument;
@@ -414,7 +441,7 @@ export class MediaService {
 
     const media = await this.mediaModel.findById(validId).lean().exec();
     if (!media) {
-      throw new NotFoundException('Media not found');
+      throw new NotFoundException(MediaErrorMessage.NotFound);
     }
 
     await this.cleanupMediaReferences(validId, cleanupSummary);
@@ -425,7 +452,7 @@ export class MediaService {
       .exec();
 
     if (!removed) {
-      throw new NotFoundException('Media not found');
+      throw new NotFoundException(MediaErrorMessage.NotFound);
     }
 
     if (this.isUploadedMedia(removed)) {
@@ -546,6 +573,8 @@ export class MediaService {
     const nextBlock: Record<string, unknown> = { ...block };
     let changed = false;
 
+    // blockPlacements in media-placements.ts marks references skipped by
+    // customCollectionOnly as manualCleanup in the editor's usage preview.
     const cleanupCustomCollectionButton = (
       rawButton: unknown,
       buttonPath: string,
