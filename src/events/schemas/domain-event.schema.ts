@@ -230,6 +230,14 @@ domainEventSchema.index(
 domainEventSchema.index({ 'blocks.items.mediaId': 1 }, { sparse: true });
 domainEventSchema.index({ 'blocks.customItems.mediaId': 1 }, { sparse: true });
 domainEventSchema.index(
+  { 'blocks.buttons.block.media.mediaId': 1 },
+  { sparse: true },
+);
+domainEventSchema.index(
+  { 'blocks.buttons.block.items.mediaId': 1 },
+  { sparse: true },
+);
+domainEventSchema.index(
   { 'blocks.buttons.block.customItems.mediaId': 1 },
   { sparse: true },
 );

@@ -58,6 +58,15 @@ describe('MediaController', () => {
 
   it('should restrict admin routes to admin and editor', () => {
     expect(
+      Reflect.getMetadata(
+        IS_PUBLIC_KEY,
+        MediaController.prototype.findAdminUsages,
+      ),
+    ).toBeUndefined();
+    expect(
+      Reflect.getMetadata(ROLES_KEY, MediaController.prototype.findAdminUsages),
+    ).toEqual([Role.Admin, Role.Editor]);
+    expect(
       Reflect.getMetadata(ROLES_KEY, MediaController.prototype.findAllAdmin),
     ).toEqual([Role.Admin, Role.Editor]);
     expect(
