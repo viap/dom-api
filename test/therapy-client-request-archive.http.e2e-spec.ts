@@ -123,6 +123,370 @@ mongoDescribe(
       expect((await profile()).clients[0].therapyRequest).toEqual(oid(request));
     });
 
+    describe('ordinary requests with Telegram contacts', () => {
+      const colleague = newId();
+      const login = { network: 'telegram', username: 'synthetic_client' };
+      const confirmed = { ...login, id: '101' };
+      const renamed = { ...confirmed, username: 'renamed_client' };
+      const different = { ...login, id: '202' };
+      const phone = { network: 'phone', username: 'other', id: '202' };
+      const colleagueProfile = () =>
+        records.profiles.findOne({ _id: oid(colleague) });
+      const card = (entry: string, actor: string) =>
+        call('get', '/psychologists/me/clients/' + entry, actor).expect(200);
+
+      beforeEach(async () => {
+        await records.users.updateOne(
+          { _id: oid(client) },
+          { $set: { telegramId: '101', contacts: [login] } },
+        );
+        await records.profiles.insertOne({
+          _id: oid(colleague),
+          user: oid(other),
+          clients: [],
+        });
+        await records.requests.updateOne(
+          { _id: oid(request) },
+          { $set: { contacts: [confirmed] } },
+        );
+        await accept().expect(201, 'true');
+        const first = await requestRow();
+        expect(first.acceptance.userId).toBe(client);
+        await records.sessions.insertOne({
+          psychologist: oid(owner),
+          client: oid(client),
+          clientEntryId: first.clientEntryId,
+          therapyRequest: oid(request),
+          duration: 60,
+          dateTime: Date.UTC(2025, 0, 1),
+        });
+      });
+
+      async function submit(
+        psychologist: string,
+        contacts: object[],
+        user?: string,
+        stored = false,
+      ) {
+        const data = {
+          name: 'Synthetic applicant',
+          descr: 'Synthetic',
+          contacts,
+        };
+        if (stored) {
+          const row = await records.requests.insertOne({
+            ...data,
+            psychologist: oid(psychologist),
+            user: oid(user),
+            createdAt: new Date('2025-01-01'),
+            accepted: false,
+          });
+          return String(row.insertedId);
+        }
+        const result = await call('post', '/therapy-requests', admin, {
+          ...data,
+          psychologist,
+          user,
+        }).expect(201);
+        return result.body._id as string;
+      }
+
+      it.each([
+        {
+          label: 'old staff link, different login',
+          user: admin,
+          contacts: [login],
+        },
+        {
+          label: 'old staff link, same login',
+          user: admin,
+          contacts: [login],
+          staffMatch: true,
+        },
+        {
+          label: 'no matches',
+          contacts: [{ ...login, username: 'unused_login' }],
+        },
+        { label: 'contact only', contacts: [login] },
+        { label: 'multiple matches', contacts: [login], staffMatch: true },
+        { label: 'ID without link', contacts: [confirmed] },
+        {
+          label: 'no permanent ID',
+          user: admin,
+          contacts: [confirmed],
+          staffMatch: true,
+        },
+        {
+          label: 'empty ID',
+          user: admin,
+          contacts: [{ ...login, id: '' }],
+          staffMatch: true,
+        },
+        { label: 'wrong ID', user: client, contacts: [different] },
+        {
+          label: 'conflicting IDs',
+          user: client,
+          contacts: [confirmed, different],
+        },
+        {
+          label: 'reversed conflicting IDs',
+          user: client,
+          contacts: [different, confirmed],
+        },
+        {
+          label: 'ID only on another network',
+          user: client,
+          contacts: [login, { ...phone, id: '101' }],
+        },
+      ])(
+        'isolates $label and reuses only its own saved IDs',
+        async ({ user, contacts, staffMatch }) => {
+          await records.users.updateOne(
+            { _id: oid(admin) },
+            {
+              $set: {
+                contacts: [
+                  staffMatch ? login : { ...login, username: 'staff' },
+                ],
+              },
+            },
+          );
+          const cards = [manual(), manual({ user: oid(admin) })];
+          await records.profiles.updateOne(
+            { _id: oid(colleague) },
+            { $set: { clients: cards } },
+          );
+          const id = await submit(colleague, contacts, user, user === admin);
+          const read = () => records.requests.findOne({ _id: oid(id) });
+          const before = await read();
+          const first = await requestRow();
+          const original = await profile();
+          const previousUsers = await records.users.distinct('_id');
+          const route = '/therapy-requests/' + id + '/accept';
+          await call('post', route, other).expect(201, 'true');
+          const saved = await read();
+          expect(saved).toMatchObject({
+            ...before,
+            updatedAt: expect.any(Date),
+            accepted: true,
+            acceptancePending: false,
+            acceptance: { newUser: true, entryId: saved.clientEntryId },
+          });
+          const fresh = oid(saved.acceptance.userId);
+          expect(previousUsers).not.toContainEqual(fresh);
+          const created = await records.users.findOne({ _id: fresh });
+          expect(created).toMatchObject({ name: before.name });
+          expect(created).not.toHaveProperty('telegramId');
+          const entries = [
+            ...cards,
+            expect.objectContaining({
+              user: fresh,
+              clientEntryId: saved.clientEntryId,
+              therapyRequest: oid(id),
+            }),
+          ];
+          expect((await colleagueProfile()).clients).toEqual(entries);
+          expect(await records.users.countDocuments()).toBe(5);
+          await call('post', route, other).expect(201, 'true');
+          expect(await read()).toEqual(saved);
+          expect((await colleagueProfile()).clients).toEqual(entries);
+          expect(await records.users.countDocuments()).toBe(5);
+          expect(await profile()).toEqual(original);
+          expect(await requestRow()).toEqual(first);
+        },
+      );
+
+      const verified = [
+        { label: 'same login', contacts: [confirmed] },
+        { label: 'new login', contacts: [renamed] },
+        { label: 'login first', contacts: [login, renamed] },
+        { label: 'ID first', contacts: [renamed, login] },
+        { label: 'repeated ID', contacts: [renamed, confirmed] },
+        { label: 'unrelated ID', contacts: [phone, renamed] },
+        { label: 'no Telegram', contacts: [phone] },
+      ];
+
+      describe.each([true, false])('stored request=%s', (stored) => {
+        it.each(verified)(
+          'keeps the same user with another psychologist: $label',
+          async ({ contacts }) => {
+            const id = await submit(colleague, contacts, client, stored);
+            await call(
+              'post',
+              '/therapy-requests/' + id + '/accept',
+              other,
+            ).expect(201, 'true');
+            const saved = await records.requests.findOne({ _id: oid(id) });
+            expect(saved.acceptance).toMatchObject({
+              userId: client,
+              newUser: false,
+            });
+            expect((await colleagueProfile()).clients).toEqual([
+              expect.objectContaining({
+                user: oid(client),
+                clientEntryId: saved.clientEntryId,
+                therapyRequest: oid(id),
+              }),
+            ]);
+            expect(await records.users.countDocuments()).toBe(4);
+            expect((await card(saved.clientEntryId, other)).body).toMatchObject(
+              {
+                personHours: 0,
+                sessions: [],
+              },
+            );
+            await call('post', '/therapy-sessions/me', other, {
+              psychologist: colleague,
+              client,
+              clientEntryId: saved.clientEntryId,
+              therapyRequest: id,
+              duration: 90,
+              price: { value: 100, currency: 'gel' },
+            }).expect(201);
+            expect((await card(saved.clientEntryId, other)).body).toMatchObject(
+              {
+                personHours: 1.5,
+                sessions: [{ duration: 90 }],
+              },
+            );
+            expect(
+              (await card((await requestRow()).clientEntryId, ownerUser)).body,
+            ).toMatchObject({
+              personHours: 1,
+              sessions: [{ duration: 60 }],
+            });
+          },
+        );
+
+        it.each(verified)(
+          'keeps ACTIVE_COURSE with the same psychologist: $label',
+          async ({ contacts }) => {
+            const id = await submit(owner, contacts, client, stored);
+            const snapshot = () =>
+              Promise.all([
+                profile(),
+                requestRow(),
+                records.requests.findOne({ _id: oid(id) }),
+                records.users.countDocuments(),
+              ]);
+            const before = await snapshot();
+            const response = await call(
+              'post',
+              '/therapy-requests/' + id + '/accept',
+            ).expect(409);
+            expect(response.body.code).toBe('ACTIVE_COURSE');
+            expect(await snapshot()).toEqual(before);
+          },
+        );
+      });
+
+      it('opens a new entry for the confirmed client after archiving the first course', async () => {
+        const first = await requestRow();
+        const { expectedVersion } = (await call('get', path).expect(200)).body;
+        await call('post', path + '/archive', ownerUser, {
+          expectedVersion,
+        }).expect(200);
+        const id = await submit(owner, [renamed], client);
+        await call('post', '/therapy-requests/' + id + '/accept').expect(
+          201,
+          'true',
+        );
+        const saved = await records.requests.findOne({ _id: oid(id) });
+        expect(saved.clientEntryId).not.toBe(first.clientEntryId);
+        expect(saved.acceptance).toMatchObject({
+          newUser: false,
+          userId: client,
+        });
+        expect((await card(first.clientEntryId, ownerUser)).body).toMatchObject(
+          {
+            status: 'archived',
+            sessions: [{ duration: 60 }],
+            personHours: 1,
+          },
+        );
+        expect((await card(saved.clientEntryId, ownerUser)).body).toMatchObject(
+          {
+            status: 'active',
+            sessions: [],
+            personHours: 1,
+          },
+        );
+      });
+
+      it('still offers a manual entry for a confirmed ID after a rename', async () => {
+        const entry = manual();
+        await records.profiles.updateOne(
+          { _id: oid(colleague) },
+          { $push: { clients: entry } },
+        );
+        const id = await submit(colleague, [renamed], client);
+        const response = await call(
+          'post',
+          '/therapy-requests/' + id + '/accept',
+          other,
+        ).expect(409);
+        expect(response.body).toMatchObject({
+          code: 'CHOICE_REQUIRED',
+          clientEntryIds: [entry.clientEntryId],
+          modes: ['attach', 'separate'],
+        });
+      });
+    });
+
+    it('distinguishes a missing accepted flag in the bot admin and personal queues', async () => {
+      const legacy = newId();
+      const data = {
+        name: 'Synthetic applicant',
+        contacts: [{ network: 'telegram', username: 'same_login' }],
+        createdAt: new Date(),
+      };
+      await records.requests.replaceOne(
+        { _id: oid(request) },
+        { ...data, accepted: false },
+      );
+      await records.requests.insertOne({ _id: oid(legacy), ...data });
+      const previous = process.env.BOT_CLIENT_NAME;
+      const clientName = 'synthetic-telegram-client';
+      process.env.BOT_CLIENT_NAME = clientName;
+      try {
+        const token = app
+          .get(JwtService)
+          .sign({ authMethod: 'telegram', userId: admin, clientName });
+        const queue = await http(app.getHttpServer())
+          .get('/therapy-requests?accepted=false')
+          .set('Authorization', 'Bearer ' + token)
+          .expect(200);
+        expect(queue.body.map((row) => row._id).sort()).toEqual(
+          [request, legacy].sort(),
+        );
+      } finally {
+        if (previous === undefined) delete process.env.BOT_CLIENT_NAME;
+        else process.env.BOT_CLIENT_NAME = previous;
+      }
+      for (const id of [request, legacy])
+        await call('put', '/therapy-requests/' + id, admin, {
+          psychologist: owner,
+        }).expect(200);
+      const personal = await call(
+        'get',
+        '/therapy-requests/psychologist/me?accepted=false',
+      ).expect(200);
+      expect(personal.body.map((row) => row._id)).toEqual([request]);
+      for (const id of [personal.body[0]._id, legacy]) {
+        const route = '/therapy-requests/' + id;
+        expect((await call('get', route).expect(200)).body._id).toBe(id);
+        await call('post', route + '/accept').expect(201, 'true');
+      }
+      const entries = (await profile()).clients;
+      expect(entries.map((entry) => String(entry.therapyRequest))).toEqual([
+        request,
+        legacy,
+      ]);
+      expect(new Set(entries.map((entry) => String(entry.user))).size).toBe(2);
+      expect(new Set(entries.map((entry) => entry.clientEntryId)).size).toBe(2);
+      expect(await records.users.countDocuments()).toBe(6);
+    });
+
     it.each(['attach', 'separate'])(
       'preserves history and commits exactly the selected %s decision',
       async (mode) => {
@@ -434,9 +798,9 @@ mongoDescribe(
       'wrong owner',
       'wrong reverse',
       'missing user',
+      'malformed user',
       'missing profile',
       'pending session',
-      'contact only',
     ])('rejects %s before creating a dependent record', async (defect) => {
       const initialUsers = await records.users.countDocuments();
       let expected: string;
@@ -450,29 +814,17 @@ mongoDescribe(
           { $set: { psychologist: oid(newId()) } },
         );
         expected = 'OWNER_MISSING';
-      } else if (defect === 'missing user') {
+      } else if (defect === 'missing user' || defect === 'malformed user') {
         await records.requests.updateOne(
           { _id: oid(request) },
-          { $set: { user: oid(newId()) } },
+          {
+            $set: { user: defect === 'missing user' ? oid(newId()) : 'broken' },
+          },
         );
         expected = 'CLIENT_USER_MISSING';
       } else if (defect === 'pending session') {
         await records.sessions.insertOne({ therapyRequest: oid(request) });
         expected = 'PENDING_HAS_LINK';
-      } else if (defect === 'contact only') {
-        const contacts = [
-          { network: 'telegram', username: 'synthetic_identity' },
-        ];
-        await records.users.updateOne(
-          { _id: oid(client) },
-          { $set: { contacts } },
-        );
-        await records.requests.updateOne(
-          { _id: oid(request) },
-          { $unset: { user: '' }, $set: { contacts } },
-        );
-        await addCards(manual());
-        expected = 'IDENTITY_UNCONFIRMED';
       } else {
         await records.requests.updateOne(
           { _id: oid(request) },
