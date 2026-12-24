@@ -98,6 +98,44 @@ mongoDescribe('MongoDB course writes and recovery', () => {
     expect(Object.keys((await profile()).courseLocks)).toHaveLength(0);
   });
 
+  it('resumes a pre-existing linked intent even if its manual login no longer matches', async () => {
+    await records.requests.updateOne(
+      { _id: oid(request) },
+      { $set: { user: oid(client) } },
+    );
+    afterWrite(records.requests, (u) => !!u.$set?.acceptance, crash);
+    const api = new RequestAcceptance(records);
+    await expect(api.accept(request, owner)).rejects.toThrow(
+      'simulated disconnect',
+    );
+    const { acceptance } = await req();
+    expect(acceptance).toMatchObject({ userId: client, newUser: false });
+    // Model the saved decision of the old form, which trusted equal logins.
+    await records.requests.updateOne(
+      { _id: oid(request) },
+      { $set: { contacts: [{ network: 'telegram', username: 'old_name' }] } },
+    );
+    await records.users.updateOne(
+      { _id: oid(client) },
+      { $set: { contacts: [{ network: 'telegram', username: 'new_name' }] } },
+    );
+    await api.accept(request, owner);
+    await api.accept(request, owner);
+    expect(await req()).toMatchObject({
+      accepted: true,
+      acceptancePending: false,
+      acceptance,
+    });
+    expect((await profile()).clients).toEqual([
+      expect.objectContaining({
+        user: oid(client),
+        clientEntryId: acceptance.entryId,
+        therapyRequest: oid(request),
+      }),
+    ]);
+    expect(await records.users.countDocuments()).toBe(4);
+  });
+
   it('persists false for a legacy request with no accepted field and refuses a malformed saved intent', async () => {
     await records.requests.updateOne(
       { _id: oid(request) },

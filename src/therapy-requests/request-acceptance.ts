@@ -46,34 +46,32 @@ export class RequestAcceptance {
   constructor(readonly records: CourseRecords) {}
 
   private async identity(request: RequestRow) {
-    const username = telegramName(request.contacts);
-    if (request.user != null) {
-      const id = rawId(request.user);
-      const user =
-        id &&
-        (await this.records.users.findOne(
-          { _id: oid(id) },
-          { projection: { contacts: 1 } },
-        ));
-      if (!user) conflict('CLIENT_USER_MISSING', rawId(request._id));
-      if (!username || username === telegramName(user.contacts)) return id;
-    }
-    // A contact-only match could refer to another person's account. Staff can
-    // correct the request's user before confirming a course for that account.
-    if (
-      !request.sourceApplicationId &&
-      username &&
+    if (request.user == null) return null;
+    const id = rawId(request.user);
+    const user =
+      id &&
       (await this.records.users.findOne(
+        { _id: oid(id) },
         {
-          contacts: {
-            $elemMatch: { network: SocialNetworks.Telegram, username },
-          },
+          projection: request.sourceApplicationId
+            ? { contacts: 1 }
+            : { telegramId: 1 },
         },
-        { projection: { _id: 1 } },
-      ))
-    )
-      conflict('IDENTITY_UNCONFIRMED', rawId(request._id));
-    return null;
+      ));
+    if (!user) conflict('CLIENT_USER_MISSING', rawId(request._id));
+    if (request.sourceApplicationId) {
+      const username = telegramName(request.contacts);
+      return !username || username === telegramName(user.contacts) ? id : null;
+    }
+
+    // Older forms linked the staff member even for a manually entered login.
+    const contacts: mongo.Document[] = request.contacts ?? [];
+    const telegram = contacts.filter(
+      (c) => c.network === SocialNetworks.Telegram,
+    );
+    if (!telegram.length) return id;
+    const ids = new Set(telegram.map((c) => c.id).filter(Boolean));
+    return ids.size === 1 && ids.has(user.telegramId) ? id : null;
   }
 
   private async plan(
