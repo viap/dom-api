@@ -77,6 +77,8 @@ pageSchema.index({ 'blocks.media.mediaId': 1 }, { sparse: true });
 pageSchema.index({ 'blocks.backgroundMedia.mediaId': 1 }, { sparse: true });
 pageSchema.index({ 'blocks.items.mediaId': 1 }, { sparse: true });
 pageSchema.index({ 'blocks.customItems.mediaId': 1 }, { sparse: true });
+pageSchema.index({ 'blocks.buttons.block.media.mediaId': 1 }, { sparse: true });
+pageSchema.index({ 'blocks.buttons.block.items.mediaId': 1 }, { sparse: true });
 pageSchema.index(
   { 'blocks.buttons.block.customItems.mediaId': 1 },
   { sparse: true },
@@ -122,6 +124,14 @@ pageSchema.index(
 pageSchema.index({ 'blocks.blocks.media.mediaId': 1 }, { sparse: true });
 pageSchema.index({ 'blocks.blocks.items.mediaId': 1 }, { sparse: true });
 pageSchema.index({ 'blocks.blocks.customItems.mediaId': 1 }, { sparse: true });
+pageSchema.index(
+  { 'blocks.blocks.buttons.block.media.mediaId': 1 },
+  { sparse: true },
+);
+pageSchema.index(
+  { 'blocks.blocks.buttons.block.items.mediaId': 1 },
+  { sparse: true },
+);
 pageSchema.index(
   { 'blocks.blocks.buttons.block.customItems.mediaId': 1 },
   { sparse: true },

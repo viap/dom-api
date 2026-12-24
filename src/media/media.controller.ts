@@ -32,11 +32,13 @@ import { UploadMediaDto } from './dto/upload-media.dto';
 import { MediaService } from './media.service';
 import { createMediaSchema } from './schemas/joi.create-media.schema';
 import { mediaAdminQuerySchema } from './schemas/joi.media-admin-query.schema';
+import { mediaUsageQuerySchema } from './schemas/joi.media-usage-query.schema';
 import { mediaQuerySchema } from './schemas/joi.media-query.schema';
 import { updateMediaSchema } from './schemas/joi.update-media.schema';
 import { uploadMediaSchema } from './schemas/joi.upload-media.schema';
 import { MediaAdminQueryParams } from './types/admin-query-params.interface';
 import { MediaQueryParams } from './types/query-params.interface';
+import { MediaUsageCursor } from './types/media-usage.interface';
 import { UploadedMediaFile } from './types/uploaded-media-file.interface';
 
 @Controller('media')
@@ -64,6 +66,16 @@ export class MediaController {
   @Roles(Role.Admin, Role.Editor)
   findAllAdminFolders() {
     return this.mediaService.findAllAdminFolders();
+  }
+
+  @Get('admin/:id/usages')
+  @Roles(Role.Admin, Role.Editor)
+  findAdminUsages(
+    @Param('id') id: string,
+    @Query(new JoiValidationPipe(mediaUsageQuerySchema))
+    query: { cursor?: MediaUsageCursor },
+  ) {
+    return this.mediaService.findAdminUsages(id, query.cursor);
   }
 
   @Post('bulk')

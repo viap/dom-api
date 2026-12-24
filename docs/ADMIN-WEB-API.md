@@ -335,6 +335,7 @@ Domain-agnostic asset registry.
 - `GET /media` public
 - `GET /media/admin` admin/editor
 - `GET /media/admin/folders` admin/editor
+- `GET /media/admin/:id/usages` admin/editor
 - `GET /media/:id` public
 - `POST /media/bulk` public
 - `GET /media/:id/content` public
@@ -431,16 +432,14 @@ Admin:
 - uploaded asset rendering through the stored `url`, `GET /media/:id/content`, or `GET /media/:id/thumbnail`
 - frontend apps such as `dom-web` may proxy uploaded media through their own same-origin route while still consuming the stored `url`
 
-### Deletion behavior
+### Usage preview and deletion
 
-- `DELETE /media/:id` uses a MongoDB transaction to atomically:
-  1. Clean up references in Pages (removes media from RichText, Hero, and Gallery blocks; removes empty Gallery blocks entirely)
-  2. Unset `mediaId` on matching Events
-  3. Unset `photoId` on matching People
-  4. Unset `logoId` on matching Partners
-  5. Delete the media record
-- File cleanup (original + thumbnail) happens after the transaction commits on a best-effort basis
-- Requires MongoDB replica set or mongos; returns `500` if transactions are unavailable
+- `GET /media/admin/:id/usages` reads structured references to a published or unpublished file. It includes drafts and hidden placements. It does not scan manually inserted URLs in HTML or SEO.
+- The response contains `mediaId`, `owners` and `nextCursor`. A page contains up to 20 owners ordered by kind (page, event, person, partner), then by ID. Each owner includes all its placements, including repeats. Pass the returned cursor as `?cursor=...` for the same file until `nextCursor` is null.
+- A successful check with no matches returns an empty `owners` array. A missing media record returns HTTP 404 with code `MEDIA_NOT_FOUND`. A malformed cursor or a cursor for another file returns HTTP 400.
+- The preview describes saved references at read time. Replace links marked `manualCleanup: true` before deletion. The current cleanup leaves images in rich text or galleries opened by buttons on CTA and rich text blocks.
+- `DELETE /media/:id` cleans known references in pages, events, people and partners, then removes the media record. These writes run sequentially without a transaction. A failure can leave partial changes.
+- For uploads, removal of the original and thumbnail is best effort after the record is removed. Deleting an external entry leaves the source file on its host.
 
 ### Selection guidance
 

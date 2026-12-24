@@ -64,6 +64,7 @@ Related docs:
 | Method   | Route        | Access        | Intended UI        |
 | -------- | ------------ | ------------- | ------------------ |
 | `GET`    | `/media`     | Public        | Public site, admin |
+| `GET`    | `/media/admin/:id/usages` | Admin, Editor | Admin only |
 | `GET`    | `/media/:id` | Public        | Public site, admin |
 | `POST`   | `/media/bulk`| Public        | Public site, admin |
 | `POST`   | `/media`     | Admin, Editor | Admin only         |
@@ -74,7 +75,8 @@ Notes:
 
 - public reads only expose published records
 - `GET /media/admin` supports `isPublished` boolean filter
-- `DELETE /media/:id` uses a transaction to clean up references in Pages, Events, People, and Partners
+- `GET /media/admin/:id/usages` reads structured placements, including drafts and hidden content, before deletion
+- `DELETE /media/:id` cleans known references in Pages, Events, People and Partners before removing the record. These writes are not atomic.
 
 ---
 
