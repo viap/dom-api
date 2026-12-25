@@ -221,10 +221,11 @@ The API implements comprehensive protection against NoSQL injection attacks:
 
 ### Deployment Workflow Requirements
 
-- Required GitHub Actions secrets:
-  - `PORT`, `WEBSOCKET_PORT`, `CORS_ORIGINS`, `PUBLIC_WEB_URL`
+- Set both required media settings in **Settings → Environments → prod → Environment variables** in `dom-api`. The workflow reads them from `vars` when creating `config/.env` and starting the API on the server.
   - `MEDIA_USAGE_WEB_ORIGINS` — comma-separated HTTP(S) origins serving this media library on the Web. Include the port when non-default and omit paths.
   - `MEDIA_USAGE_API_BASE_URLS` — comma-separated public HTTP(S) API bases for the same library, including any path prefix. Set this to `none` if there is no public API address. Do not leave it empty.
+- Required GitHub Actions secrets:
+  - `PORT`, `WEBSOCKET_PORT`, `CORS_ORIGINS`, `PUBLIC_WEB_URL`
   - `JWT_SECRET`
   - `BOT_CLIENT_NAME`, `BOT_CLIENT_PASSWORD`
   - `WEB_CLIENT_NAME`, `WEB_CLIENT_PASSWORD`
