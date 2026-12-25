@@ -39,6 +39,7 @@ function forEachEntry<T>(
 export function blockPlacements(
   blocks: PageRootBlock[] = [],
   mediaId: string,
+  onHtml?: (content: string, segments: UsageSegment[], hidden: boolean) => void,
 ): MediaPlacement[] {
   const placements: MediaPlacement[] = [];
 
@@ -48,6 +49,8 @@ export function blockPlacements(
     ancestors: UsageSegment[],
     parentHidden: boolean,
     manualCleanup = false,
+    buttonDepth = 0,
+    manualAllowed = true,
   ) {
     if (block.type === PageBlockType.ApplicationForm) return;
     const path = [...ancestors, segment(block.type, index, block.title)];
@@ -79,13 +82,29 @@ export function blockPlacements(
           [...parent, segment('button', i, button.label)],
           hidden || itemHidden || !isButtonVisible(button),
           retained,
+          buttonDepth + 1,
+          manualAllowed && buttonDepth === 0,
         );
       }
     }
 
     switch (block.type) {
       case PageBlockType.Group:
-        forEachEntry(block.blocks, (child, i) => visit(child, i, path, hidden));
+        forEachEntry(block.blocks, (child, i) =>
+          visit(
+            child,
+            i,
+            path,
+            hidden,
+            false,
+            buttonDepth,
+            manualAllowed &&
+              ancestors.length === 0 &&
+              buttonDepth === 0 &&
+              (child as PageRootBlock).type !== PageBlockType.Group &&
+              (child as PageRootBlock).type !== PageBlockType.Hero,
+          ),
+        );
         break;
       case PageBlockType.RichText:
         if (block.media?.mediaId === mediaId) add({ type: 'image' });
@@ -118,6 +137,8 @@ export function blockPlacements(
         });
         break;
       case PageBlockType.Html:
+        if (manualAllowed && typeof block.content === 'string')
+          onHtml?.(block.content, path, hidden);
         forEachEntry(block.snippets, (snippet, i) =>
           visitButton(snippet.button, 0, [...path, segment('snippet', i)]),
         );

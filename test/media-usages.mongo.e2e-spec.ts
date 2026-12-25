@@ -1,3 +1,9 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as manualExtractors from '@/media/media-manual-references';
+import { createPageSchema } from '@/pages/schemas/joi.create-page.schema';
 import { INestApplication } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
@@ -31,6 +37,17 @@ import {
 mongoDescribe('GET /media/admin/:id/usages', () => {
   let app: INestApplication;
   let db: Connection;
+  const previousCwd = process.cwd();
+  let sandbox: string;
+  const envKeys = [
+    'JWT_SECRET',
+    'MEDIA_USAGE_WEB_ORIGINS',
+    'MEDIA_USAGE_API_BASE_URLS',
+    'MEDIA_READ_FALLBACK_DIR',
+  ];
+  const previousEnv = Object.fromEntries(
+    envKeys.map((key) => [key, process.env[key]]),
+  );
   const tokens = new Map<string, string>();
   const oid = () => new Types.ObjectId();
   const domainId = oid();
@@ -69,6 +86,12 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
   });
 
   beforeAll(async () => {
+    sandbox = await mkdtemp(join(tmpdir(), 'dom-media-usages-'));
+    process.chdir(sandbox);
+    process.env.JWT_SECRET = randomBytes(32).toString('hex');
+    process.env.MEDIA_USAGE_WEB_ORIGINS = 'https://web.example.test';
+    process.env.MEDIA_USAGE_API_BASE_URLS = 'https://api.example.test/api';
+    delete process.env.MEDIA_READ_FALLBACK_DIR;
     const module = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
@@ -108,6 +131,12 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
   afterAll(async () => {
     await db?.dropDatabase();
     await app?.close();
+    process.chdir(previousCwd);
+    if (sandbox) await rm(sandbox, { recursive: true, force: true });
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
   });
 
   it('indexes all six CTA media paths on the collections that can contain them', async () => {
@@ -494,4 +523,486 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
       spy.mockRestore();
     }
   });
+
+  const uploaded = async () => {
+    const _id = oid();
+    await db.model(Media.name).create({
+      _id,
+      kind: MediaKind.Image,
+      url: `/media/${_id}/content`,
+      storageKey: `synthetic/${_id}.png`,
+      isPublished: false,
+    });
+    return String(_id);
+  };
+  const html = (id: string) => ({
+    type: 'html',
+    id: 'html',
+    content: `<img src="/media/${id}/content"><img src="/unrelated"><img src="/media/${id}/content">`,
+  });
+  const manual = async (id: string, cursor?: string, role = 'editor') =>
+    (
+      await get(id, role)
+        .query({ coverage: 'manual-v1', ...(cursor ? { cursor } : {}) })
+        .expect(200)
+    ).body;
+
+  it('keeps legacy empty owners, validates coverage and protects uploaded unpublished records', async () => {
+    const id = await uploaded();
+    await db.collection('pages').insertOne(page([html(id)]));
+    expect((await read(id)).owners).toEqual([]);
+    expect((await manual(id)).owners).toHaveLength(1);
+    await get(id, '').query({ coverage: 'manual-v1' }).expect(401);
+    await get(id, 'user').query({ coverage: 'manual-v1' }).expect(403);
+    expect(
+      (await get(id).query({ coverage: 'unknown' }).expect(400)).body.errors,
+    ).toHaveProperty('coverage');
+    for (const missing of ['bad', String(oid())]) {
+      expect(
+        (await get(missing).query({ coverage: 'manual-v1' }).expect(404)).body
+          .code,
+      ).toBe('MEDIA_NOT_FOUND');
+    }
+    await get(id).query({ coverage: 'manual-v1', cursor: 'bad' }).expect(400);
+  });
+
+  it.each([0, 1, 20, 21, 43])(
+    'matches the independent fixture oracle for %i owners despite false candidates and type collisions',
+    async (count) => {
+      const id = await uploaded();
+      const expected: string[] = [];
+      const sameId = oid();
+      for (let i = 0; i < count; i++) {
+        const kind = i < 20 ? 'page' : 'event';
+        const _id = i === 0 || i === 20 ? sameId : oid();
+        const data = {
+          _id,
+          domainId,
+          ...page([gallery(id), html(id)]),
+          seo: { canonical: `https://web.example.test/media/${id}/content` },
+        };
+        await db
+          .collection(kind === 'page' ? 'pages' : 'events')
+          .insertOne(data);
+        expected.push(`${kind}:${_id}`);
+        // A candidate in both broad scans is not necessarily a saved reference.
+        await db.collection(kind === 'page' ? 'pages' : 'events').insertOne({
+          domainId,
+          ...page([{ type: 'html', content: `<p>${id}</p>` }]),
+          seo: { description: id },
+        });
+      }
+      expected.sort((a, b) => {
+        const [ak, ai] = a.split(':');
+        const [bk, bi] = b.split(':');
+        return ak === bk ? ai.localeCompare(bi) : ak === 'page' ? -1 : 1;
+      });
+      const actual: string[] = [];
+      let cursor: string | undefined;
+      let portions = 0;
+      do {
+        const response = await manual(id, cursor);
+        expect(response.coverage).toBe('manual-v1');
+        expect(response.domainScope).toBe('activeOnly');
+        if (portions++ === 0) expect(response.domains).toEqual([]);
+        else expect(response).not.toHaveProperty('domains');
+        expect(response.owners.length).toBeLessThanOrEqual(20);
+        for (const owner of response.owners) {
+          actual.push(`${owner.kind}:${owner.id}`);
+          expect(owner.placements).toHaveLength(1);
+          expect(owner.manualReferences).toEqual([
+            {
+              kind: 'htmlImage',
+              segments: [{ type: 'html', position: 2 }],
+              hidden: false,
+              variant: 'content',
+              imagePositions: [1, 3],
+            },
+            {
+              kind: 'seo',
+              field: 'canonical',
+              classification: 'canonical',
+              variant: 'content',
+            },
+          ]);
+        }
+        cursor = response.nextCursor;
+        expect(portions).toBeLessThan(5);
+      } while (cursor);
+      expect(actual).toEqual(expected);
+    },
+  );
+
+  it('filters domains in MongoDB by current roles, independently of the 20 owner limit', async () => {
+    const id = await uploaded();
+    const both = await db
+      .model<User>(User.name)
+      .create({ name: 'both', roles: [Role.Admin, Role.Editor] });
+    tokens.set('both', app.get(JwtService).sign({ userId: String(both._id) }));
+    const active = oid();
+    const disabled = oid();
+    await db.collection('domains').insertMany([
+      {
+        _id: active,
+        title: 'Active',
+        slug: 'active',
+        isActive: true,
+        order: 2,
+        seo: { ogImage: `https://web.example.test/media/${id}/content` },
+      },
+      {
+        _id: disabled,
+        title: 'Disabled',
+        slug: 'disabled',
+        isActive: false,
+        order: 1,
+        seo: { ogImage: `https://web.example.test/media/${id}/content` },
+      },
+    ]);
+    for (const role of ['admin', 'both', 'editor']) {
+      const response = await manual(id, undefined, role);
+      expect(response.owners).toEqual([]);
+      expect(response.domainScope).toBe(
+        role === 'editor' ? 'activeOnly' : 'all',
+      );
+      expect(response.domains.map((d) => d.id)).toEqual(
+        role === 'editor'
+          ? [String(active)]
+          : [String(disabled), String(active)],
+      );
+      expect(JSON.stringify(response)).not.toContain('https://');
+    }
+    await db
+      .collection('pages')
+      .insertMany(Array.from({ length: 21 }, () => page([html(id)])));
+    const first = await manual(id);
+    expect(first.owners).toHaveLength(20);
+    expect(first.domains).toHaveLength(1);
+    expect(await manual(id, first.nextCursor)).not.toHaveProperty('domains');
+    await db.collection('domains').deleteOne({ _id: active });
+    expect((await manual(id)).domains).toEqual([]);
+    expect((await manual(id, undefined, 'admin')).domains).toHaveLength(1);
+    await db
+      .model<User>(User.name)
+      .updateOne({ _id: both._id }, { $set: { roles: [Role.Editor] } });
+    expect((await manual(id, undefined, 'both')).domainScope).toBe(
+      'activeOnly',
+    );
+  });
+
+  it('saves SEO through Joi and Mongoose and keeps independent URLs on deletion', async () => {
+    const id = await uploaded();
+    const url = `https://web.example.test/media/${id}/content`;
+    const validated = await createPageSchema.validateAsync({
+      ...page([gallery(id), html(id)]),
+      seo: {
+        ogImage: `/media/${id}/content`,
+        canonical: url,
+        'twitter:image': url,
+      },
+    });
+    const saved = await db.model<Page>(Page.name).create(validated);
+    expect(
+      (await manual(id)).owners[0].manualReferences
+        .filter((r) => r.kind === 'seo')
+        .map((r) => r.classification),
+    ).toEqual(['notEmitted', 'canonical', 'meta']);
+    await remove(id);
+    const retained = await db.model<Page>(Page.name).findById(saved._id).lean();
+    expect(retained.seo).toEqual(validated.seo);
+    expect(retained.blocks).toContainEqual(expect.objectContaining(html(id)));
+    expect(JSON.stringify(retained.blocks)).not.toContain('mediaId');
+  });
+
+  it('returns warning-only owners and does not expand domain inheritance after replacing its image', async () => {
+    const oldId = await uploaded();
+    const nextId = await uploaded();
+    const oldUrl = `https://web.example.test/media/${oldId}/content`;
+    const domain = await db.collection('domains').insertOne({
+      title: 'Only source',
+      slug: 'only-source',
+      isActive: true,
+      order: 0,
+      seo: { ogImage: oldUrl },
+    });
+    await db.collection('pages').insertMany([
+      { ...page([]), domainId: domain.insertedId },
+      { ...page([]), domainId: domain.insertedId },
+      { ...page([]), seo: { canonical: oldUrl } },
+    ]);
+    await db
+      .collection('events')
+      .insertOne({ ...page([]), domainId: domain.insertedId });
+    const before = await manual(oldId);
+    expect(before.owners).toHaveLength(1);
+    expect(before.owners[0].placements).toEqual([]);
+    expect(before.owners[0].manualReferences).toEqual([
+      {
+        kind: 'seo',
+        field: 'canonical',
+        classification: 'canonical',
+        variant: 'content',
+      },
+    ]);
+    expect(before.domains).toHaveLength(1);
+    await db.collection('domains').updateOne(
+      { _id: domain.insertedId },
+      {
+        $set: {
+          'seo.ogImage': `https://web.example.test/media/${nextId}/content`,
+        },
+      },
+    );
+    expect((await manual(oldId)).domains).toEqual([]);
+    expect((await manual(oldId)).owners).toHaveLength(1);
+    expect((await manual(nextId)).domains).toHaveLength(1);
+    expect((await manual(nextId)).owners).toEqual([]);
+  });
+
+  it('never performs additional domain reads for external files under either role', async () => {
+    const id = await createMedia();
+    await db.collection('pages').insertOne(page([gallery(id), html(id)]));
+    const spy = jest
+      .spyOn(db.model('Domain'), 'find')
+      .mockImplementation(() => {
+        throw new Error('must not read domains');
+      });
+    try {
+      for (const role of ['admin', 'editor']) {
+        const response = await manual(id, undefined, role);
+        expect(response.domainScope).toBe('notApplicable');
+        expect(response.domains).toEqual([]);
+        expect(response.owners[0].manualReferences).toEqual([]);
+      }
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fails the whole extended request when domain reads fail', async () => {
+    const id = await uploaded();
+    await db.collection('pages').insertOne(page([html(id)]));
+    const spy = jest
+      .spyOn(db.model('Domain'), 'find')
+      .mockImplementationOnce(() => {
+        throw new Error('private source failure');
+      });
+    try {
+      const response = await get(id)
+        .query({ coverage: 'manual-v1' })
+        .expect(503);
+      expect(response.body).not.toHaveProperty('owners');
+      expect(JSON.stringify(response.body)).not.toContain(
+        'private source failure',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('accepts explicit none and fails invalid or missing address configuration only for uploaded extended reads', async () => {
+    const id = await uploaded();
+    const external = await createMedia();
+    const original = process.env.MEDIA_USAGE_API_BASE_URLS;
+    try {
+      process.env.MEDIA_USAGE_API_BASE_URLS = 'none';
+      expect((await manual(id)).owners).toEqual([]);
+      for (const value of [undefined, '', 'not-a-url']) {
+        if (value === undefined) delete process.env.MEDIA_USAGE_API_BASE_URLS;
+        else process.env.MEDIA_USAGE_API_BASE_URLS = value;
+        await get(id).query({ coverage: 'manual-v1' }).expect(503);
+        await get(id).expect(200);
+        expect((await manual(external)).domainScope).toBe('notApplicable');
+      }
+    } finally {
+      process.env.MEDIA_USAGE_API_BASE_URLS = original;
+    }
+  });
+
+  it.each(['extractHtmlImageReferences', 'extractSeoReferences'] as const)(
+    'does not return partial success after %s fails',
+    async (method) => {
+      const id = await uploaded();
+      await db
+        .collection('pages')
+        .insertMany([page([gallery(id), html(id)]), page([html(id)])]);
+      const original = manualExtractors[method];
+      let calls = 0;
+      const spy = jest
+        .spyOn(manualExtractors, method)
+        .mockImplementation((...args: any[]) => {
+          if (++calls === 2) throw new Error('private extraction detail');
+          return (original as (...input: any[]) => any)(...args);
+        });
+      try {
+        const response = await get(id)
+          .query({ coverage: 'manual-v1' })
+          .expect(503);
+        expect(calls).toBe(2);
+        expect(response.body).not.toHaveProperty('owners');
+        expect(JSON.stringify(response.body)).not.toContain(
+          'private extraction detail',
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it('does not return matched owners when a later structured source fails', async () => {
+    const id = await uploaded();
+    await db.collection('pages').insertOne(page([html(id)]));
+    const spy = jest
+      .spyOn(db.model('Partner'), 'find')
+      .mockImplementationOnce(() => {
+        throw new Error('private structured detail');
+      });
+    try {
+      const response = await get(id)
+        .query({ coverage: 'manual-v1' })
+        .expect(503);
+      expect(response.body).not.toHaveProperty('owners');
+      expect(JSON.stringify(response.body)).not.toContain(
+        'private structured detail',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it('paginates manual-only owners past long false chains without depending on structured candidates', async () => {
+    const id = await uploaded();
+    await db.collection('pages').insertMany(
+      Array.from({ length: 45 }, () => ({
+        ...page([{ type: 'html', content: `<p>${id}</p>` }]),
+        seo: { description: id },
+      })),
+    );
+    const rows = Array.from({ length: 45 }, (_, index) => ({
+      _id: oid(),
+      ...page(index % 2 ? [] : [html(id)]),
+      seo:
+        index % 2
+          ? { canonical: `https://web.example.test/media/${id}/content` }
+          : {},
+    }));
+    await db.collection('pages').insertMany([...rows].reverse());
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const response = await manual(id, cursor);
+      for (const owner of response.owners) {
+        seen.push(owner.id);
+        expect(owner.placements).toEqual([]);
+        const index = rows.findIndex((row) => String(row._id) === owner.id);
+        expect(owner.manualReferences).toEqual(
+          index % 2
+            ? [
+                {
+                  kind: 'seo',
+                  field: 'canonical',
+                  classification: 'canonical',
+                  variant: 'content',
+                },
+              ]
+            : [
+                {
+                  kind: 'htmlImage',
+                  segments: [{ type: 'html', position: 1 }],
+                  hidden: false,
+                  variant: 'content',
+                  imagePositions: [1, 3],
+                },
+              ],
+        );
+      }
+      cursor = response.nextCursor;
+      expect(seen.length).toBeLessThanOrEqual(45);
+    } while (cursor);
+    expect(seen).toEqual(rows.map((row) => String(row._id)));
+  });
+  it.each([
+    ...[
+      'direct',
+      'button',
+      'custom',
+      'snippet',
+      'heroButtons',
+      'heroLegacy',
+      'groupDirect',
+      'groupButton',
+      'groupCustom',
+      'groupSnippet',
+    ].map((route) => ['page', route]),
+    ...[
+      'direct',
+      'button',
+      'custom',
+      'snippet',
+      'heroButtons',
+      'heroLegacy',
+    ].map((route) => ['event', route]),
+  ])(
+    'queries the actual MongoDB %s HTML candidate path %s',
+    async (kind, route) => {
+      const id = await uploaded();
+      const leaf = html(id);
+      const embedded = button(leaf);
+      const grouped = route.startsWith('group');
+      const baseRoute = grouped
+        ? route.slice(5).replace(/^./, (c) => c.toLowerCase())
+        : route;
+      const blocks = {
+        direct: leaf,
+        button: { type: 'cta', buttons: [embedded] },
+        custom: {
+          type: 'entityCollection',
+          entityType: 'custom',
+          customItems: [{ button: embedded }],
+        },
+        snippet: {
+          type: 'html',
+          content: '<p>Outer</p>',
+          snippets: [{ button: embedded }],
+        },
+        heroButtons: { type: 'hero', items: [{ buttons: [embedded] }] },
+        heroLegacy: { type: 'hero', items: [{ button: embedded }] },
+      };
+      const paths = {
+        direct: ['html'],
+        button: ['cta', 'button', 'html'],
+        custom: ['entityCollection', 'customItem', 'button', 'html'],
+        snippet: ['html', 'snippet', 'button', 'html'],
+        heroButtons: ['hero', 'heroItem', 'button', 'html'],
+        heroLegacy: ['hero', 'heroItem', 'button', 'html'],
+      };
+      const block = blocks[baseRoute];
+      const row = {
+        domainId,
+        ...page([
+          grouped
+            ? { type: 'group', isVisible: false, blocks: [block] }
+            : block,
+        ]),
+      };
+      await db.collection(kind === 'page' ? 'pages' : 'events').insertOne(row);
+      const response = await manual(id);
+      expect(response.owners).toHaveLength(1);
+      const owner = response.owners[0];
+      expect(owner.kind).toBe(kind);
+      expect(owner.placements).toEqual([]);
+      expect(owner.manualReferences).toHaveLength(1);
+      expect(owner.manualReferences[0]).toEqual(
+        expect.objectContaining({
+          kind: 'htmlImage',
+          hidden: grouped,
+          variant: 'content',
+          imagePositions: [1, 3],
+        }),
+      );
+      expect(
+        owner.manualReferences[0].segments.map((segment) => segment.type),
+      ).toEqual([...(grouped ? ['group'] : []), ...paths[baseRoute]]);
+    },
+  );
 });

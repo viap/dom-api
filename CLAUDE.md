@@ -182,6 +182,8 @@ All variables are loaded from `config/.env` via `ConfigModule.forRoot({ envFileP
 | `PUBLIC_WEB_URL` | Telegram-compatible site origin used for both links in application notifications |
 | `TELEGRAM_BOT_USERNAME` | Telegram bot username, without `@`, used to build public contact-link deep links |
 | `APPLICATION_MESSAGING_ENABLED` | Enables application-scoped official Telegram queueing, delivery reports, and reply ingestion; defaults off |
+| `MEDIA_USAGE_WEB_ORIGINS` | Required comma-separated exact HTTP(S) Web origins for manual media usage checks |
+| `MEDIA_USAGE_API_BASE_URLS` | Required public API bases with optional path prefix, or explicit `none`; validated before deployment/restart |
 | `MONGO_URL` | MongoDB connection string |
 | `MEDIA_READ_FALLBACK_DIR` | Optional, ignored unless `NODE_ENV=dev`: absolute `uploads` dir read when a media file/thumbnail is missing under `./uploads` (worktree previews reuse the main checkout's media). Never written or deleted. Previews share the main database: media uploaded in a preview has its file only in that worktree, and deleting media in a preview removes the record for the main API too |
 | `MONGO_DBNAME` | Database name |

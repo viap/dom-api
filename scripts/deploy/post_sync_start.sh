@@ -11,6 +11,8 @@ require_env \
   PORT \
   WEBSOCKET_PORT \
   CORS_ORIGINS \
+  MEDIA_USAGE_WEB_ORIGINS \
+  MEDIA_USAGE_API_BASE_URLS \
   PUBLIC_WEB_URL \
   TELEGRAM_BOT_USERNAME \
   APPLICATION_MESSAGING_ENABLED \
@@ -40,6 +42,7 @@ npm ci --omit=dev
 echo "Validating CORS_ORIGINS format..."
 validate_cors_origins "${CORS_ORIGINS}"
 echo "Configured CORS_ORIGINS: ${CORS_ORIGINS}"
+node -e "require('./dist/media/media-usage-addresses').parseMediaUsageAddresses(process.env.MEDIA_USAGE_WEB_ORIGINS, process.env.MEDIA_USAGE_API_BASE_URLS)"
 
 if [[ ! "${TELEGRAM_BOT_USERNAME}" =~ ^[A-Za-z0-9_]{5,32}$ ]]; then
   echo "TELEGRAM_BOT_USERNAME must be a valid Telegram username without @" >&2

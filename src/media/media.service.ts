@@ -1,4 +1,17 @@
 import {
+  ForbiddenException,
+  ServiceUnavailableException,
+  HttpException,
+} from '@nestjs/common';
+import { Domain, DomainDocument } from '@/domains/schemas/domain.schema';
+import { UserContext } from '@/common/user-context/user-context.interface';
+import { Role } from '@/roles/enums/roles.enum';
+import { parseMediaUsageAddresses } from './media-manual-references';
+import {
+  MediaUsageReadBudget,
+  readManualMediaUsages,
+} from './media-manual-usages';
+import {
   BadRequestException,
   ConflictException,
   Injectable,
@@ -9,7 +22,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { imageSize } from 'image-size';
 import { existsSync } from 'fs';
 import { copyFile, mkdir, unlink, writeFile } from 'fs/promises';
-import { Model } from 'mongoose';
+import { Model, mongo } from 'mongoose';
 import { randomUUID } from 'crypto';
 import { basename, extname, join, resolve, sep } from 'path';
 import sharp from 'sharp';
@@ -117,6 +130,7 @@ export class MediaService {
     private domainEventModel: Model<DomainEventDocument>,
     @InjectModel(Person.name) private personModel: Model<PersonDocument>,
     @InjectModel(Partner.name) private partnerModel: Model<PartnerDocument>,
+    @InjectModel(Domain.name) private domainModel: Model<DomainDocument>,
   ) {}
 
   async create(createMediaDto: CreateMediaDto): Promise<MediaDocument> {
@@ -167,7 +181,15 @@ export class MediaService {
       .exec();
   }
 
-  async findAdminUsages(id: string, cursor?: MediaUsageCursor) {
+  async findAdminUsages(
+    id: string,
+    cursor?: MediaUsageCursor,
+    coverage?: 'manual-v1',
+    context?: UserContext,
+    signal?: AbortSignal,
+  ) {
+    if (coverage === 'manual-v1')
+      return this.findManualUsages(id, cursor, context, signal);
     const mediaId = validateObjectId(id)?.toLowerCase();
     if (!mediaId || !(await this.mediaModel.exists({ _id: mediaId }))) {
       throw new NotFoundException({
@@ -189,6 +211,97 @@ export class MediaService {
       mediaId,
       cursor,
     );
+  }
+
+  private async findManualUsages(
+    id: string,
+    cursor: MediaUsageCursor | undefined,
+    context: UserContext | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (
+      !context?.userId ||
+      !Array.isArray(context.roles) ||
+      !context.roles.some((role) => role === Role.Admin || role === Role.Editor)
+    )
+      throw new ForbiddenException();
+    const mediaId = validateObjectId(id)?.toLowerCase();
+    if (!mediaId)
+      throw new NotFoundException({
+        statusCode: 404,
+        code: 'MEDIA_NOT_FOUND',
+        message: MediaErrorMessage.NotFound,
+      });
+    if (cursor && cursor.mediaId !== mediaId)
+      throw new BadRequestException(MediaErrorMessage.CursorMismatch);
+    const budget = new MediaUsageReadBudget(signal);
+    try {
+      budget.check();
+      const media = await this.mediaModel
+        .findById(mediaId)
+        .select('_id url storageKey')
+        .setOptions(budget.options())
+        .lean()
+        .exec();
+      budget.check();
+      if (!media)
+        throw new NotFoundException({
+          statusCode: 404,
+          code: 'MEDIA_NOT_FOUND',
+          message: MediaErrorMessage.NotFound,
+        });
+      const uploaded = this.isUploadedMedia(media);
+      const addresses = uploaded
+        ? parseMediaUsageAddresses(
+            process.env.MEDIA_USAGE_WEB_ORIGINS,
+            process.env.MEDIA_USAGE_API_BASE_URLS,
+          )
+        : undefined;
+      return await readManualMediaUsages(
+        {
+          page: this.pageModel,
+          event: this.domainEventModel,
+          person: this.personModel,
+          partner: this.partnerModel,
+          domain: this.domainModel,
+        },
+        mediaId,
+        cursor,
+        addresses,
+        uploaded
+          ? context.roles.includes(Role.Admin)
+            ? 'all'
+            : 'activeOnly'
+          : 'notApplicable',
+        budget,
+      );
+    } catch (error) {
+      // withRequestCancellation recognises the original reason by identity.
+      if (signal?.aborted) throw signal.reason;
+      if (error instanceof HttpException) throw error;
+      budget.check();
+      // Driver/parser messages, stacks and arbitrary error fields may include content.
+      const errorType = [
+        mongo.MongoServerError,
+        mongo.MongoNetworkError,
+        mongo.MongoError,
+        TypeError,
+        RangeError,
+        SyntaxError,
+        Error,
+      ].find((type) => error instanceof type)?.name;
+      this.logger.error({
+        event: 'media_usage_check_failed',
+        stage: budget.stage,
+        errorType: errorType ?? 'Unknown',
+        ...(error instanceof mongo.MongoError && Number.isInteger(error.code)
+          ? { code: error.code }
+          : {}),
+      });
+      throw new ServiceUnavailableException('Media usage check failed');
+    } finally {
+      budget.close();
+    }
   }
 
   async findAllAdmin(

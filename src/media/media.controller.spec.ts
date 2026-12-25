@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import 'reflect-metadata';
 import {
   BadRequestException,
@@ -14,6 +15,7 @@ describe('MediaController', () => {
   let controller: MediaController;
   const mediaService = {
     findAll: jest.fn(),
+    findAdminUsages: jest.fn(),
     findManyByIds: jest.fn(),
     findAllAdmin: jest.fn(),
     findAllAdminFolders: jest.fn(),
@@ -29,6 +31,49 @@ describe('MediaController', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     controller = new MediaController(mediaService as unknown as MediaService);
+  });
+
+  it('preserves the legacy call without extra options', () => {
+    controller.findAdminUsages('507f1f77bcf86cd799439011', {});
+    expect(mediaService.findAdminUsages).toHaveBeenCalledWith(
+      '507f1f77bcf86cd799439011',
+      undefined,
+    );
+  });
+  it('passes trusted context and disconnect cancellation and removes listeners', async () => {
+    const request = new EventEmitter();
+    const response = new EventEmitter();
+    const context = { userId: '507f1f77bcf86cd799439012', roles: [Role.Admin] };
+    let signal: AbortSignal;
+    let finish: (value: unknown) => void;
+    mediaService.findAdminUsages.mockImplementation(
+      (_id, _cursor, _coverage, _context, captured) => {
+        signal = captured;
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    const pending = controller.findAdminUsages(
+      '507f1f77bcf86cd799439011',
+      { coverage: 'manual-v1' },
+      context,
+      request as never,
+      response as never,
+    );
+    expect(mediaService.findAdminUsages).toHaveBeenCalledWith(
+      '507f1f77bcf86cd799439011',
+      undefined,
+      'manual-v1',
+      context,
+      signal,
+    );
+    response.emit('close');
+    expect(signal.aborted).toBe(true);
+    finish(undefined);
+    await pending;
+    expect(request.listenerCount('aborted')).toBe(0);
+    expect(response.listenerCount('close')).toBe(0);
   });
 
   it('should be defined', () => {
