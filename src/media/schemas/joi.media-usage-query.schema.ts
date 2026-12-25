@@ -3,6 +3,7 @@ import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { ownerKinds } from '../types/media-usage.interface';
 
 export const mediaUsageQuerySchema = Joi.object({
+  coverage: Joi.string().valid('manual-v1'),
   cursor: Joi.string()
     .max(64)
     .custom((value: string, helpers) => {

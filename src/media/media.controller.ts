@@ -1,3 +1,6 @@
+import { GetUserContext } from '@/common/user-context/user-context.decorator';
+import { UserContext } from '@/common/user-context/user-context.interface';
+import { withRequestCancellation } from '@/common/utils/with-request-cancellation';
 import {
   BadRequestException,
   Body,
@@ -13,12 +16,13 @@ import {
   Post,
   Query,
   Res,
+  Req,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { memoryStorage } from 'multer';
 import { Public } from '@/auth/decorators/public.decorator';
 import { bulkIdsSchema } from '@/common/schemas/joi.bulk-ids.schema';
@@ -73,9 +77,22 @@ export class MediaController {
   findAdminUsages(
     @Param('id') id: string,
     @Query(new JoiValidationPipe(mediaUsageQuerySchema))
-    query: { cursor?: MediaUsageCursor },
+    query: { cursor?: MediaUsageCursor; coverage?: 'manual-v1' },
+    @GetUserContext() context?: UserContext,
+    @Req() request?: Request,
+    @Res({ passthrough: true }) response?: Response,
   ) {
-    return this.mediaService.findAdminUsages(id, query.cursor);
+    if (!query.coverage)
+      return this.mediaService.findAdminUsages(id, query.cursor);
+    return withRequestCancellation(request, response, (signal) =>
+      this.mediaService.findAdminUsages(
+        id,
+        query.cursor,
+        query.coverage,
+        context,
+        signal,
+      ),
+    );
   }
 
   @Post('bulk')

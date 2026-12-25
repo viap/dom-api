@@ -78,6 +78,8 @@ jobs:
           envkey_NODE_ENV: prod
           envkey_PORT: ${{secrets.PORT}}
           envkey_WEBSOCKET_PORT: ${{secrets.WEBSOCKET_PORT}}
+          envkey_MEDIA_USAGE_WEB_ORIGINS: ${{secrets.MEDIA_USAGE_WEB_ORIGINS}}
+          envkey_MEDIA_USAGE_API_BASE_URLS: ${{secrets.MEDIA_USAGE_API_BASE_URLS}}
           envkey_CORS_ORIGINS: ${{secrets.CORS_ORIGINS}}
           envkey_PUBLIC_WEB_URL: ${{secrets.PUBLIC_WEB_URL}}
           envkey_TELEGRAM_BOT_USERNAME: ${{vars.TELEGRAM_BOT_USERNAME}}
@@ -176,6 +178,8 @@ jobs:
           command: |
             export PORT="${{secrets.PORT}}"
             export WEBSOCKET_PORT="${{secrets.WEBSOCKET_PORT}}"
+            export MEDIA_USAGE_WEB_ORIGINS="${{secrets.MEDIA_USAGE_WEB_ORIGINS}}"
+            export MEDIA_USAGE_API_BASE_URLS="${{secrets.MEDIA_USAGE_API_BASE_URLS}}"
             export CORS_ORIGINS="${{secrets.CORS_ORIGINS}}"
             export PUBLIC_WEB_URL="${{secrets.PUBLIC_WEB_URL}}"
             export TELEGRAM_BOT_USERNAME="${{vars.TELEGRAM_BOT_USERNAME}}"

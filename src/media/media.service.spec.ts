@@ -1,3 +1,4 @@
+import { Domain } from '@/domains/schemas/domain.schema';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { getModelToken } from '@nestjs/mongoose';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -136,6 +137,7 @@ describe('MediaService', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
+        { provide: getModelToken(Domain.name), useValue: {} },
         MediaService,
         {
           provide: getModelToken(Media.name),
@@ -547,6 +549,7 @@ describe('MediaService', () => {
         mockDomainEventModel as never,
         mockPersonModel as never,
         mockPartnerModel as never,
+        {} as never,
       );
     };
     try {

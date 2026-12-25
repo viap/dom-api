@@ -19,6 +19,8 @@ require_env \
   PORT \
   WEBSOCKET_PORT \
   CORS_ORIGINS \
+  MEDIA_USAGE_WEB_ORIGINS \
+  MEDIA_USAGE_API_BASE_URLS \
   PUBLIC_WEB_URL \
   JWT_SECRET \
   BOT_CLIENT_NAME \
@@ -35,6 +37,7 @@ cd "${APP_ROOT}"
 echo "Validating CORS_ORIGINS format..."
 validate_cors_origins "${CORS_ORIGINS}"
 echo "Configured CORS_ORIGINS: ${CORS_ORIGINS}"
+node -e "require('./dist/media/media-usage-addresses').parseMediaUsageAddresses(process.env.MEDIA_USAGE_WEB_ORIGINS, process.env.MEDIA_USAGE_API_BASE_URLS)"
 
 echo "Restarting domApi with updated environment..."
 pm2 restart domApi --update-env

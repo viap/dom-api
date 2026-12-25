@@ -1,3 +1,4 @@
+import { Domain, domainSchema } from '@/domains/schemas/domain.schema';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
@@ -15,6 +16,7 @@ import { Media, mediaSchema } from './schemas/media.schema';
   imports: [
     MongooseModule.forFeature([
       { name: Media.name, schema: mediaSchema },
+      { name: Domain.name, schema: domainSchema },
       { name: Page.name, schema: pageSchema },
       { name: DomainEvent.name, schema: domainEventSchema },
       { name: Person.name, schema: personSchema },

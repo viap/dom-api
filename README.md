@@ -223,6 +223,8 @@ The API implements comprehensive protection against NoSQL injection attacks:
 
 - Required GitHub Actions secrets:
   - `PORT`, `WEBSOCKET_PORT`, `CORS_ORIGINS`, `PUBLIC_WEB_URL`
+  - `MEDIA_USAGE_WEB_ORIGINS` — comma-separated HTTP(S) origins serving this media library on the Web. Include the port when non-default and omit paths.
+  - `MEDIA_USAGE_API_BASE_URLS` — comma-separated public HTTP(S) API bases for the same library, including any path prefix. Set this to `none` if there is no public API address. Do not leave it empty.
   - `JWT_SECRET`
   - `BOT_CLIENT_NAME`, `BOT_CLIENT_PASSWORD`
   - `WEB_CLIENT_NAME`, `WEB_CLIENT_PASSWORD`

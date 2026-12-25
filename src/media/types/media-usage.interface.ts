@@ -42,10 +42,39 @@ export interface MediaOwner {
   domainId?: string;
   status: PageStatus | EffectiveEventLifecycle | 'published' | 'unpublished';
   placements: MediaPlacement[];
+  manualReferences?: ManualReference[];
 }
 
 export interface MediaUsages {
   mediaId: string;
   owners: MediaOwner[];
   nextCursor: string | null;
+}
+
+export type MediaVariant = 'content' | 'thumbnail';
+export interface HtmlImageReference {
+  kind: 'htmlImage';
+  segments: UsageSegment[];
+  hidden: boolean;
+  variant: MediaVariant;
+  imagePositions: number[];
+}
+export interface SeoReference {
+  kind: 'seo';
+  field: string | null;
+  classification: 'ogImage' | 'canonical' | 'notEmitted' | 'meta';
+  variant: MediaVariant;
+}
+export type ManualReference = HtmlImageReference | SeoReference;
+export interface MediaDomainUsage {
+  id: string;
+  title: string;
+  slug: string;
+  isActive: boolean;
+  manualReferences: SeoReference[];
+}
+export interface ManualMediaUsages extends MediaUsages {
+  coverage: 'manual-v1';
+  domainScope: 'all' | 'activeOnly' | 'notApplicable';
+  domains?: MediaDomainUsage[];
 }
