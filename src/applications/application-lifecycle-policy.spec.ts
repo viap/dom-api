@@ -52,6 +52,26 @@ describe('lifecycle preview semantic contract', () => {
     history: false,
     reverseVersion: 'reverse',
   });
+  it('requires explicit pristine evidence on legacy rows and binds it to lifecycle versions', () => {
+    const source = {
+      ...row(),
+      creationProtocolVersion: 1,
+      initialNotification: { state: 'unavailable' },
+    };
+    expect(purgeBlockers(source)).toContain('history_unverifiable');
+    const pristine = { ...source, purgePristine: true };
+    expect(purgeBlockers(pristine)).toEqual([]);
+    expect(purgeBlockers({ ...pristine, purgePristine: false })).toContain(
+      'history_unverifiable',
+    );
+    expect(lifecycleVersion(pristine, facts(), 'synthetic')).not.toBe(
+      lifecycleVersion(
+        { ...pristine, purgePristine: false },
+        facts(),
+        'synthetic',
+      ),
+    );
+  });
   it('binds changed Event facts, but not acquisition of the same semantic Event fence', () => {
     const source = row(),
       before = facts();
@@ -70,20 +90,10 @@ describe('lifecycle preview semantic contract', () => {
       },
     };
     expect(lifecycleVersion(source, owned, 'synthetic')).toBe(version);
-    expect(
-      lifecycleActions(source, owned, {
-        trashWrite: true,
-        restoreRegistration: false,
-      })[0].reasons,
-    ).toContain('operation_pending');
-    expect(
-      lifecycleActions(
-        source,
-        owned,
-        { trashWrite: true, restoreRegistration: false },
-        'owner',
-      )[0].allowed,
-    ).toBe(true);
+    expect(lifecycleActions(source, owned)[0].reasons).toContain(
+      'operation_pending',
+    );
+    expect(lifecycleActions(source, owned, 'owner')[0].allowed).toBe(true);
     owned.registration.eventFacts.registrationRevision++;
     expect(lifecycleVersion(source, owned, 'synthetic')).not.toBe(version);
   });
@@ -91,25 +101,16 @@ describe('lifecycle preview semantic contract', () => {
     const source = row(),
       inspection = facts();
     inspection.deliveries.ambiguous = true;
-    const options = lifecycleActions(source, inspection, {
-      trashWrite: true,
-      restoreRegistration: false,
-    });
+    const options = lifecycleActions(source, inspection);
     expect(options[0].allowed).toBe(true);
     expect(options[1].reasons).toContain('notification_ambiguous');
     inspection.deliveries.unresolvedNotices = true;
-    expect(
-      lifecycleActions(source, inspection, {
-        trashWrite: true,
-        restoreRegistration: false,
-      })[0].reasons,
-    ).toContain('delivery_unresolved');
+    expect(lifecycleActions(source, inspection)[0].reasons).toContain(
+      'delivery_unresolved',
+    );
   });
   it('requires no invented effects when trashing an unlinked application', () => {
-    const actions = lifecycleActions(row(), facts(), {
-      trashWrite: true,
-      restoreRegistration: false,
-    });
+    const actions = lifecycleActions(row(), facts());
     expect(actions[0]).toMatchObject({
       action: 'trash',
       allowed: true,

@@ -129,6 +129,7 @@ describe('A1 applications inbox HTTP contract', () => {
     const base = intake(f);
     for (const privateFields of [
       { lifecycleOperation: {} },
+      { purgePristine: true },
       { trash: {} },
       { initialNotification: {} },
       { writeAttempt: {} },
@@ -162,11 +163,11 @@ describe('A1 applications inbox HTTP contract', () => {
         .expect(200);
       expect(res.headers['cache-control']).toBe('private, no-store');
       expect(res.body).toEqual({
-        quickStatus: false,
+        quickStatus: true,
         trashRead: role === 'admin',
-        trashWrite: false,
-        purge: false,
-        restoreRegistration: false,
+        trashWrite: role === 'admin',
+        purge: role === 'admin',
+        restoreRegistration: role === 'admin',
       });
     }
     await f.http().get('/applications').expect(401);

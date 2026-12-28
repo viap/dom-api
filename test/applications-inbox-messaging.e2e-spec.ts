@@ -34,7 +34,6 @@ import {
 // A4 uses the real A1 HTTP app, guards, identities, indexes and two connections.
 // Every database is a unique synthetic *_test database allocated by A1.
 describe('A4 application inbox messaging', () => {
-  const savedTrashFlag = process.env.APPLICATION_TRASH_ENABLED;
   let f: InboxFixture;
   let service: ApplicationMessagesService;
   let notifications: NotificationsService;
@@ -48,7 +47,6 @@ describe('A4 application inbox messaging', () => {
   });
   beforeAll(async () => {
     f = await inboxFixture();
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
     service = f.module.get(ApplicationMessagesService);
     notifications = f.module.get(NotificationsService);
     routes = f.module.get(ApplicationNotificationRoutesService);
@@ -72,23 +70,17 @@ describe('A4 application inbox messaging', () => {
   });
   afterAll(async () => {
     try {
+      await f?.app.close();
+    } finally {
       try {
-        await f?.app.close();
+        await f?.connection.close(true);
       } finally {
         try {
-          await f?.connection.close(true);
+          await f?.peer.dropDatabase();
         } finally {
-          try {
-            await f?.peer.dropDatabase();
-          } finally {
-            await f?.peer.close(true);
-          }
+          await f?.peer.close(true);
         }
       }
-    } finally {
-      if (savedTrashFlag === undefined)
-        delete process.env.APPLICATION_TRASH_ENABLED;
-      else process.env.APPLICATION_TRASH_ENABLED = savedTrashFlag;
     }
   });
 
@@ -1468,57 +1460,47 @@ describe('A4 application inbox messaging', () => {
       expectedDeliveryVersion: entry.version,
       basis: 'sender_stopped_no_retry',
     };
-    process.env.APPLICATION_TRASH_ENABLED = 'false';
-    try {
-      await f
-        .http()
-        .post(`/applications/${row.id}/delivery-reconciliation`)
-        .set(auth())
-        .send(command)
-        .expect(403);
-      await f
-        .http()
-        .post(`/applications/${row.id}/delivery-reconciliation`)
-        .set(auth('editor'))
-        .send(command)
-        .expect(403);
-      await parents().updateOne(
-        { _id: row.id },
-        {
-          $set: {
-            coordinatorRevision: 2,
-            coordinatorNotice: { ...notice, operation: 'общая-выдача' },
-            handoff: {
-              state: 'needs_psychologist',
-              revision: 1,
-              followup: { ...notice, operation: 'общая-выдача' },
-            },
+
+    await f
+      .http()
+      .post(`/applications/${row.id}/delivery-reconciliation`)
+      .set(auth('editor'))
+      .send(command)
+      .expect(403);
+    await parents().updateOne(
+      { _id: row.id },
+      {
+        $set: {
+          coordinatorRevision: 2,
+          coordinatorNotice: { ...notice, operation: 'общая-выдача' },
+          handoff: {
+            state: 'needs_psychologist',
+            revision: 1,
+            followup: { ...notice, operation: 'общая-выдача' },
           },
         },
-      );
-      const next = (await assignment.due([session])).filter(
-        (item) => item.applicationId === String(row.id),
-      );
-      expect(next).toHaveLength(1);
-      const [second] = await Promise.all([
-        assignment.claim(String(row.id), next[0].key, session),
-        assignment.report(first.claimId, {
-          outcome: 'sent',
-          messageId: ++serial,
-        }),
-      ]);
-      expect(second).toMatchObject({ duties: ['coordinator', 'followup'] });
-      const current = await parents().findOne({ _id: row.id });
-      expect(current.coordinatorNotice.claimId).toBe(second.claimId);
-      expect(current.handoff.followup.claimId).toBe(second.claimId);
-      expect(current.coordinatorNotice.state).toBe('claimed');
-      await assignment.report(first.claimId, { outcome: 'retryable' });
-      expect(
-        (await parents().findOne({ _id: row.id })).coordinatorNotice.claimId,
-      ).toBe(second.claimId);
-    } finally {
-      process.env.APPLICATION_TRASH_ENABLED = 'true';
-    }
+      },
+    );
+    const next = (await assignment.due([session])).filter(
+      (item) => item.applicationId === String(row.id),
+    );
+    expect(next).toHaveLength(1);
+    const [second] = await Promise.all([
+      assignment.claim(String(row.id), next[0].key, session),
+      assignment.report(first.claimId, {
+        outcome: 'sent',
+        messageId: ++serial,
+      }),
+    ]);
+    expect(second).toMatchObject({ duties: ['coordinator', 'followup'] });
+    const current = await parents().findOne({ _id: row.id });
+    expect(current.coordinatorNotice.claimId).toBe(second.claimId);
+    expect(current.handoff.followup.claimId).toBe(second.claimId);
+    expect(current.coordinatorNotice.state).toBe('claimed');
+    await assignment.report(first.claimId, { outcome: 'retryable' });
+    expect(
+      (await parents().findOne({ _id: row.id })).coordinatorNotice.claimId,
+    ).toBe(second.claimId);
   });
 
   it.each(['title', 'message', 'entity'] as const)(
