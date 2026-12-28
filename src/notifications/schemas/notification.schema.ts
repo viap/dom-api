@@ -11,6 +11,24 @@ export type NotificationDocument = Notification &
 
 @Schema({ timestamps: true })
 export class Notification {
+  @Prop({ type: Object, select: false })
+  applicationEvent?: {
+    version: 1;
+    kind: 'creation' | 'reply';
+    eventId: string;
+    applicationId: mongoose.Types.ObjectId;
+  };
+
+  @Prop({ select: false })
+  dispatchClosed?: boolean;
+
+  @Prop({
+    type: [mongoose.Schema.Types.ObjectId],
+    default: undefined,
+    select: false,
+  })
+  applicationReferences?: mongoose.Types.ObjectId[];
+
   @Prop({ required: true, default: () => new Date() })
   startsAt: Date;
 
@@ -64,7 +82,21 @@ export class Notification {
 
 export const schemaNotification = SchemaFactory.createForClass(Notification);
 
+schemaNotification.set('toJSON', {
+  transform: (_document, value) => {
+    delete value.applicationEvent;
+    delete value.applicationReferences;
+    delete value.dispatchClosed;
+    return value;
+  },
+});
+
 schemaNotification.index({ status: 1, startsAt: 1, finishAt: 1 });
 schemaNotification.index({ recipients: 1 });
 schemaNotification.index({ received: 1 });
 schemaNotification.index({ roles: 1 });
+schemaNotification.index(
+  { 'applicationEvent.kind': 1, 'applicationEvent.eventId': 1 },
+  { unique: true, partialFilterExpression: { 'applicationEvent.version': 1 } },
+);
+schemaNotification.index({ 'applicationEvent.applicationId': 1 });

@@ -16,6 +16,68 @@ const event = (overrides: Record<string, unknown> = {}) =>
 
 describe('shared Event registration policy', () => {
   const now = new Date('2026-11-13T09:00:00.000Z');
+  it.each(['deadline', 'end', 'recurring-end'])(
+    'uses actual closing boundary ±1s, including %s',
+    (kind) => {
+      const closing = new Date('2026-11-13T10:00:00.000Z');
+      const value = event(
+        kind === 'deadline'
+          ? {
+              endAt: '2026-11-13T12:00:00.000Z',
+              registration: { isOpen: true, deadline: closing.toISOString() },
+            }
+          : kind === 'recurring-end'
+          ? {
+              endAt: '2026-11-13T12:00:00.000Z',
+              schedule: {
+                mode: 'recurring',
+                timezone: 'Asia/Tbilisi',
+                recurrence: {
+                  unit: 'week',
+                  interval: 1,
+                  anchorDate: '2026-11-13',
+                  endDate: '2026-11-13',
+                  startTime: '12:00',
+                  endTime: '14:00',
+                },
+                cancelledDates: [],
+                overrides: [],
+              },
+            }
+          : {},
+      );
+      expect(
+        getRegistrationAvailability({
+          event: value,
+          registeredCount: 0,
+          now: new Date(+closing - 1000),
+        }),
+      ).toBe('open');
+      expect(
+        getRegistrationAvailability({
+          event: value,
+          registeredCount: 0,
+          now: new Date(+closing + 1000),
+        }),
+      ).toBe('closed');
+    },
+  );
+  it('startAt is a technical transition, not registration closure', () => {
+    const value = event();
+    expect(
+      getEventNextTransitionAt(value, new Date('2026-11-13T07:59:59Z')),
+    ).toBe(value.startAt);
+    expect(
+      getRegistrationAvailability({
+        event: value,
+        registeredCount: 0,
+        now: new Date('2026-11-13T08:00:01Z'),
+      }),
+    ).toBe('open');
+    expect(
+      getEventNextTransitionAt(value, new Date('2026-11-13T08:00:01Z')),
+    ).toBe(value.endAt);
+  });
 
   it('uses deadline equality as closed and legacy lifecycle as active', () => {
     expect(

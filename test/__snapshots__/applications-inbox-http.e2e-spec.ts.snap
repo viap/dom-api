@@ -1,0 +1,1377 @@
+// Jest Snapshot v1, https://goo.gl/fbAQLP
+
+exports[`A1 applications inbox HTTP contract API-05 V3 identity /applications/public 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "@inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "identityId": "<ObjectId>",
+      "type": "telegram_identity",
+      "usernameSnapshot": "inbox_test",
+      "verifiedAt": "<ISO date>",
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 V3 username /applications 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "@inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "type": "telegram_username",
+      "username": "inbox_test",
+      "verification": "unverified",
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 V3 username /applications/public 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "@inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "type": "telegram_username",
+      "username": "inbox_test",
+      "verification": "unverified",
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 1,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V1 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "specialization": "Synthetic specialty",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 2,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "consultationFormat": "online",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V2 supervision 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "supervision",
+  "notes": [],
+  "payload": {
+    "formatPreference": "group",
+    "professionalRole": "Synthetic role",
+    "requestText": "Synthetic request",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 3,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "consultationFormat": "online",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications V3 supervision 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "supervision",
+  "notes": [],
+  "payload": {
+    "formatPreference": "group",
+    "professionalRole": "Synthetic role",
+    "requestText": "Synthetic request",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 1,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V1 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "specialization": "Synthetic specialty",
+  },
+  "schemaVersion": 1,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 2,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "consultationFormat": "online",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V2 supervision 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "telegram",
+        "username": "inbox_test",
+      },
+    ],
+    "name": "Synthetic applicant",
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "supervision",
+  "notes": [],
+  "payload": {
+    "formatPreference": "group",
+    "professionalRole": "Synthetic role",
+    "requestText": "Synthetic request",
+  },
+  "schemaVersion": 2,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 corporate_training 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "corporate_training",
+  "notes": [],
+  "payload": {
+    "companyName": "Synthetic company",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 event_registration 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "event_registration",
+  "notes": [],
+  "payload": {
+    "eventId": "<ObjectId>",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "event",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 general 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "general",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 partnership 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "partnership",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "organizationName": "Synthetic organization",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 program_enrollment 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "program_enrollment",
+  "notes": [],
+  "payload": {
+    "message": "Synthetic message",
+    "programId": "<ObjectId>",
+  },
+  "schemaVersion": 3,
+  "source": {
+    "entityId": "<ObjectId>",
+    "entityType": "program",
+  },
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 specialist_request 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "specialist_request",
+  "notes": [],
+  "payload": {
+    "consultationFormat": "online",
+    "message": "Synthetic message",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;
+
+exports[`A1 applications inbox HTTP contract API-05 baseline /applications/public V3 supervision 1`] = `
+{
+  "__v": 0,
+  "_id": "<ObjectId>",
+  "applicant": {
+    "contacts": [
+      {
+        "_id": "<ObjectId>",
+        "hidden": false,
+        "network": "phone",
+        "username": "+995555010101",
+      },
+    ],
+    "name": "Synthetic applicant",
+    "preferredContact": {
+      "phoneE164": "+995555010101",
+      "type": "phone",
+      "whatsappAvailable": false,
+    },
+  },
+  "createdAt": "<ISO date>",
+  "domainId": "<ObjectId>",
+  "formType": "supervision",
+  "notes": [],
+  "payload": {
+    "formatPreference": "group",
+    "professionalRole": "Synthetic role",
+    "requestText": "Synthetic request",
+  },
+  "schemaVersion": 3,
+  "status": "new",
+  "updatedAt": "<ISO date>",
+}
+`;

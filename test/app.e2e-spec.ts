@@ -11,13 +11,14 @@ import { Psychologist } from '../src/psychologists/schemas/psychologist.schema';
 import { TherapyRequest } from '../src/therapy-requests/schemas/therapy-request.schema';
 import { TherapySession } from '../src/therapy-sessions/schemas/therapy-session.schema';
 import { User } from '../src/users/schemas/user.schema';
-import { TestAppModule } from './test-app.module';
+import { emptyCursor, TestAppModule } from './test-app.module';
 import { Application } from '@/applications/schemas/application.schema';
 import { ApplicationAssignmentDelivery } from '@/applications/schemas/application-assignment-delivery.schema';
 
 // Mock models for all MongoDB collections
 const mockModel = {
-  find: jest.fn(),
+  db: { db: { collection: () => ({ find: () => emptyCursor }) } },
+  find: jest.fn(() => emptyCursor),
   findById: jest.fn(),
   findOne: jest.fn(),
   create: jest.fn(),

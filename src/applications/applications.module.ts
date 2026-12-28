@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { EventRegistrationModule } from '@/events/event-registration.module';
 import { MongooseModule } from '@nestjs/mongoose';
 import { DomainsModule } from '@/domains/domains.module';
 import { EventsModule } from '@/events/events.module';
@@ -17,6 +18,7 @@ import { ApplicationMessagesController } from './application-messages.controller
 import { ApplicationMessagesService } from './application-messages.service';
 import { ApplicationsController } from './applications.controller';
 import { ApplicationsService } from './applications.service';
+import { ApplicationLifecycleService } from '@/applications/application-lifecycle.service';
 import { ApplicationContextResolver } from './application-context-resolver.service';
 import {
   ApplicationNotificationRoute,
@@ -32,6 +34,7 @@ import {
 
 @Module({
   imports: [
+    EventRegistrationModule,
     MongooseModule.forFeature([
       { name: Application.name, schema: applicationSchema },
       {
@@ -62,6 +65,7 @@ import {
   providers: [
     ApplicationContextResolver,
     ApplicationsService,
+    ApplicationLifecycleService,
     ApplicationMessagesService,
     ApplicationNotificationRoutesService,
   ],

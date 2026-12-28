@@ -5,9 +5,7 @@ import { NotificationStatuses } from '../enums/notification-statuses.enum';
 import { joiNotificationMessageEntitiesSchema } from './joi.notification-message-entity.schema';
 
 export const joiUpdateNotificationSchema = Joi.object<UpdateNotificationDto>({
-  status: Joi.array<NotificationStatuses>().items(
-    ...Object.values(NotificationStatuses),
-  ),
+  status: Joi.string().valid(...Object.values(NotificationStatuses)),
   roles: Joi.array<Role>().items(...Object.values(Role)),
   title: Joi.string(),
   message: Joi.string(),

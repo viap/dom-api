@@ -6,6 +6,8 @@ export type HandoffIntent =
   | { action: 'cancel' | 'revoke' };
 
 export interface UpdateApplicationDto {
+  mode?: 'quick_status';
+  expectedVersion?: string;
   domainId?: string;
   status?: ApplicationStatus;
   assignedTo?: string | null;
@@ -29,4 +31,11 @@ export interface UpdateApplicationDto {
     authorId: string;
     createdAt: string;
   }>;
+}
+
+export interface QuickStatusDto {
+  mode: 'quick_status';
+  status: ApplicationStatus;
+  operationId: string;
+  expectedVersion: string;
 }

@@ -1,3 +1,8 @@
+import type {
+  ApplicationTrash,
+  ApplicationLifecycleOperation,
+} from '@/applications/application-inbox-policy';
+import type { EditorWriteAttempt } from '@/applications/application-write-attempt';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import mongoose, { Document } from 'mongoose';
 import { Contact, contactSchema } from '@/common/schemas/contact.schema';
@@ -122,6 +127,36 @@ export class Application {
   @Prop({ type: Object }) handoff?: ApplicationHandoff;
   @Prop({ type: Object }) reservation?: HandoffReservation;
   @Prop() activeSave?: string;
+  @Prop({ type: Object }) trash?: ApplicationTrash;
+  @Prop() visibilityRevision?: number;
+  @Prop() replyRevision?: number;
+  @Prop() registrationCancelledAt?: Date;
+  @Prop({ type: Object }) registrationWrite?: {
+    key: string;
+    generation: number;
+    applicationId: string;
+  };
+  @Prop() registrationGeneration?: number;
+  @Prop({ type: Object }) lifecycleOperation?: ApplicationLifecycleOperation;
+  @Prop({ type: Object }) replyOperation?: Record<string, unknown>;
+  @Prop({ type: Object }) deliveryOperation?: Record<string, unknown>;
+  @Prop() lifecycleGeneration?: number;
+  @Prop({ type: [Object], default: undefined }) visibilityHistory?: Record<
+    string,
+    unknown
+  >[];
+  @Prop({ type: [Object], default: undefined }) lifecycleReceipts?: Record<
+    string,
+    unknown
+  >[];
+  @Prop() creationProtocolVersion?: number;
+  @Prop({ type: Object }) initialNotification?: Record<string, unknown>;
+  @Prop({ type: Object }) intakePending?: {
+    key: string;
+    generation: number;
+    startedAt: Date;
+  };
+  @Prop({ type: Object }) writeAttempt?: EditorWriteAttempt;
 }
 
 export const applicationSchema = SchemaFactory.createForClass(Application);
@@ -158,3 +193,46 @@ applicationSchema.index({
 });
 applicationSchema.index({ 'reservation.id': 1 }, { sparse: true });
 applicationSchema.index({ activeSave: 1 }, { sparse: true });
+applicationSchema.index({ registrationWrite: 1 }, { sparse: true });
+applicationSchema.index(
+  { 'intakePending.startedAt': 1 },
+  { partialFilterExpression: { intakePending: { $exists: true } } },
+);
+applicationSchema.index({ 'lifecycleOperation.phase': 1 }, { sparse: true });
+applicationSchema.index({ 'trash.at': -1, _id: -1 });
+// Keep list order stable, including when timestamps coincide. These partial
+// indexes also cover pre-protocol rows where trash is absent.
+applicationSchema.index(
+  { createdAt: -1, _id: -1 },
+  { partialFilterExpression: { trash: null } },
+);
+applicationSchema.index(
+  { status: 1, createdAt: -1, _id: -1 },
+  { partialFilterExpression: { trash: null } },
+);
+applicationSchema.index(
+  { 'lifecycleOperation.startedAt': 1, _id: 1 },
+  { partialFilterExpression: { 'lifecycleOperation.key': { $exists: true } } },
+);
+applicationSchema.index(
+  { _id: 1, 'replyOperation.key': 1 },
+  { partialFilterExpression: { replyOperation: { $exists: true } } },
+);
+applicationSchema.index({ 'lifecycleReceipts.key': 1 }, { sparse: true });
+// Equality queue prefixes followed by _id retain recovery traversal order.
+applicationSchema.index(
+  { 'deliveryOperation.kind': 1, _id: 1 },
+  { partialFilterExpression: { 'deliveryOperation.kind': { $exists: true } } },
+);
+applicationSchema.index(
+  { 'initialNotification.state': 1, creationProtocolVersion: 1, _id: 1 },
+  { partialFilterExpression: { 'initialNotification.state': 'pending' } },
+);
+applicationSchema.index(
+  { 'writeAttempt.phase': 1, _id: 1 },
+  { partialFilterExpression: { 'writeAttempt.phase': 'reserved' } },
+);
+applicationSchema.index(
+  { _id: 1, activeSave: 1 },
+  { partialFilterExpression: { activeSave: { $exists: true } } },
+);

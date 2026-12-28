@@ -38,3 +38,11 @@ export class ReceiveApplicationReplyDto {
   applicationId?: string;
   text?: string;
 }
+
+export class ReconcileApplicationDeliveryDto {
+  operationId: string;
+  kind: 'message' | 'assignment';
+  deliveryId: string;
+  expectedDeliveryVersion: string;
+  basis: 'sender_stopped_no_retry';
+}

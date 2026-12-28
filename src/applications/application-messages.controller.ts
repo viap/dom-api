@@ -4,6 +4,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Header,
   Param,
   Post,
 } from '@nestjs/common';
@@ -21,6 +22,7 @@ import {
   ListApplicationMessageThreadsDto,
   ReceiveApplicationReplyDto,
   ReportApplicationMessageDto,
+  ReconcileApplicationDeliveryDto,
 } from './dto/application-message.dto';
 import {
   claimApplicationMessageSchema,
@@ -28,6 +30,7 @@ import {
   listApplicationMessageThreadsSchema,
   receiveApplicationReplySchema,
   reportApplicationMessageSchema,
+  reconcileApplicationDeliverySchema,
 } from './schemas/joi.application-message.schema';
 import { ApiClient } from '@/api-clients/decorators/api-client.decorator';
 
@@ -38,12 +41,34 @@ export class ApplicationMessagesController {
   ) {}
 
   @Get('applications/:applicationId/messages')
+  @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)
   getThread(@Param('applicationId') applicationId: string) {
     return this.applicationMessagesService.getThread(applicationId);
   }
 
+  @Get('applications/trash/:id/messages')
+  @Roles(Role.Admin)
+  @Header('Cache-Control', 'private, no-store')
+  getTrashThread(@Param('id') id: string, @GetUserContext() user: UserContext) {
+    return this.applicationMessagesService.getThread(id, true, user);
+  }
+
+  @Post('applications/:id/delivery-reconciliation')
+  @Roles(Role.Admin)
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store')
+  reconcile(
+    @Param('id') id: string,
+    @Body(new JoiValidationPipe(reconcileApplicationDeliverySchema))
+    dto: ReconcileApplicationDeliveryDto,
+    @GetUserContext() user: UserContext,
+  ) {
+    return this.applicationMessagesService.reconcileDelivery(id, dto, user);
+  }
+
   @Post('applications/:applicationId/messages')
+  @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
   createOutbound(
@@ -60,6 +85,7 @@ export class ApplicationMessagesController {
   }
 
   @Post('application-messages/claim')
+  @Header('Cache-Control', 'private, no-store')
   @Public()
   @ApiClient('BOT')
   @Throttle({ default: { limit: 120, ttl: 60000 } })
@@ -72,6 +98,7 @@ export class ApplicationMessagesController {
   }
 
   @Post('application-messages/report')
+  @Header('Cache-Control', 'private, no-store')
   @Public()
   @ApiClient('BOT')
   @Throttle({ default: { limit: 120, ttl: 60000 } })
@@ -84,6 +111,7 @@ export class ApplicationMessagesController {
   }
 
   @Post('application-messages/threads')
+  @Header('Cache-Control', 'private, no-store')
   @Public()
   @ApiClient('BOT')
   @Throttle({ default: { limit: 30, ttl: 60000 } })
@@ -96,6 +124,7 @@ export class ApplicationMessagesController {
   }
 
   @Post('application-messages/reply')
+  @Header('Cache-Control', 'private, no-store')
   @Public()
   @ApiClient('BOT')
   @Throttle({ default: { limit: 20, ttl: 60000 } })

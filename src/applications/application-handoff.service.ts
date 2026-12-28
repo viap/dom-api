@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   OnApplicationBootstrap,
+  BeforeApplicationShutdown,
   OnApplicationShutdown,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -32,6 +33,14 @@ import { DEFAULT_TIMEZONE } from '@/common/const/timezone';
 import { CourseActor } from '@/psychologists/course-archive';
 import { RequestAcceptance } from '@/therapy-requests/request-acceptance';
 import { AcceptTherapyRequestDto } from '@/therapy-requests/dto/accept-therapy-request.dto';
+import { validateObjectId } from '@/common/utils/mongo-sanitizer';
+import {
+  applicationError,
+  ApplicationLifecycleOperation,
+  inboxApplication,
+  publishedApplication,
+  unownedApplication,
+} from '@/applications/application-inbox-policy';
 import { classifyTherapyRequestAnalytics } from '@/therapy-requests/therapy-request-classifier.core';
 import {
   TherapyRequest,
@@ -81,8 +90,12 @@ type HandoffPatch = Pick<Application, 'handoff' | 'reservation'>;
 
 @Injectable()
 export class ApplicationHandoffService
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements
+    OnApplicationBootstrap,
+    BeforeApplicationShutdown,
+    OnApplicationShutdown
 {
+  private shutdownStarted = false;
   private readonly logger = new Logger(ApplicationHandoffService.name);
   private readonly running = new Map<string, Promise<ApplicationRow>>();
   private timer?: NodeJS.Timeout;
@@ -103,6 +116,7 @@ export class ApplicationHandoffService
   }
 
   onApplicationBootstrap() {
+    if (this.shutdownStarted) return;
     this.timer = setInterval(() => {
       if (this.sweep) return;
       this.sweep = this.processDue()
@@ -116,9 +130,15 @@ export class ApplicationHandoffService
     this.timer.unref();
   }
 
+  beforeApplicationShutdown() {
+    this.shutdownStarted = true;
+    return this.onApplicationShutdown();
+  }
+
   async onApplicationShutdown() {
     clearInterval(this.timer);
     await this.sweep;
+    await Promise.allSettled([...this.running.values()]);
   }
 
   private get records() {
@@ -126,8 +146,12 @@ export class ApplicationHandoffService
   }
 
   async findApplication(id: string): Promise<ApplicationRow> {
-    if (!rawId(id)) throw new NotFoundException();
-    const application = await this.applications.findById(id).lean().exec();
+    const validId = validateObjectId(id);
+    if (!validId) throw new NotFoundException();
+    const application = await this.applications
+      .findOne({ _id: validId, ...publishedApplication() })
+      .lean()
+      .exec();
     if (!application) throw new NotFoundException('Application not found');
     return application as unknown as ApplicationRow;
   }
@@ -170,6 +194,13 @@ export class ApplicationHandoffService
     const open = !isClosedApplication(application.status);
     const mutable =
       open &&
+      !application.trash &&
+      !application.lifecycleOperation &&
+      !application.replyOperation &&
+      !application.deliveryOperation &&
+      !application.writeAttempt &&
+      !application.registrationWrite &&
+      !application.activeSave &&
       !application.reservation &&
       handoff.state !== 'accepted' &&
       handoff.reason !== 'deleted';
@@ -184,7 +215,9 @@ export class ApplicationHandoffService
       revision,
       psychologistId,
       psychologistName,
-      reason,
+      // The lifecycle reason is stored in history; legacy Web summaries have
+      // a closed reason vocabulary. Retained cancellations describe it there.
+      reason: reason === 'trashed' ? undefined : reason,
       state:
         needsContact && handoff.state !== 'needs_psychologist'
           ? 'contact_required'
@@ -230,9 +263,7 @@ export class ApplicationHandoffService
     const closed = isClosedApplication(effective.status);
     if (intent?.action === 'assign') {
       if (!this.enabled)
-        throw new ServiceUnavailableException(
-          'Application assignments are disabled',
-        );
+        applicationError(503, 'application_assignments_disabled');
       if (
         closed ||
         previous.state === 'accepted' ||
@@ -360,9 +391,12 @@ export class ApplicationHandoffService
   async processDue(now = new Date()) {
     const due = await this.applications
       .find({
+        ...publishedApplication(),
         $or: [
           { 'reservation.id': { $exists: true } },
           {
+            ...inboxApplication(),
+            ...unownedApplication(),
             'handoff.state': 'planned',
             'handoff.notice.dueAt': { $lte: now },
             activeSave: null,
@@ -467,8 +501,9 @@ export class ApplicationHandoffService
         {
           _id: application._id,
           editRevision: application.editRevision ?? null,
-          activeSave: null,
-          reservation: null,
+          ...inboxApplication(),
+          ...unownedApplication(),
+          visibilityRevision: application.visibilityRevision ?? null,
         },
         { $set: patch, $inc: { editRevision: 1 } },
         { new: true },
@@ -791,6 +826,101 @@ export class ApplicationHandoffService
     });
   }
 
+  /** Lifecycle owns the parent throughout both writes; never invokes status closure. */
+  async applyLifecycleTrash(
+    id: string,
+    operation: ApplicationLifecycleOperation,
+  ) {
+    const row = await this.findApplication(id);
+    if (
+      row.lifecycleOperation?.key !== operation.key ||
+      row.lifecycleOperation.generation !== operation.generation ||
+      row.lifecycleOperation.phase !== 'issues_closed'
+    )
+      applicationError(409, 'application_busy');
+    const previous = operation.handoff;
+    if (
+      !previous ||
+      previous.state === 'accepted' ||
+      !['planned', 'awaiting', 'needs_psychologist'].includes(previous.state)
+    )
+      return;
+    const next: ApplicationHandoff = {
+      revision: previous.revision + 1,
+      state: previous.requestId ? 'revoked' : 'not_transferred',
+      reason: 'trashed',
+      ...(previous.requestId ? { requestId: previous.requestId } : {}),
+    };
+    if (previous.requestId) {
+      const requestId = validateObjectId(previous.requestId);
+      if (!requestId) applicationError(409, 'application_version_conflict');
+      const request = await this.records.requests.findOne({
+        _id: oid(requestId),
+      });
+      const applied = request?.handoffHistory?.some(
+        (entry: mongo.Document) =>
+          entry.operationId === operation.key &&
+          entry.revision === next.revision,
+      );
+      if (!applied) {
+        const result = await this.records.requests.updateOne(
+          {
+            _id: oid(requestId),
+            sourceApplicationId: row._id,
+            'websiteHandoff.revision': previous.revision,
+            accepted: { $ne: true },
+            acceptancePending: { $ne: true },
+            clientEntryId: null,
+            status: { $ne: 'archived' },
+          },
+          {
+            $set: {
+              websiteHandoff: { state: next.state, revision: next.revision },
+              updatedAt: operation.startedAt,
+            },
+            $unset: { psychologist: '' },
+            $push: {
+              handoffHistory: {
+                state: next.state,
+                reason: 'trashed',
+                actorId: operation.actorId,
+                at: operation.startedAt,
+                revision: next.revision,
+                operationId: operation.key,
+              },
+            },
+            ...(!isLegacyCourseSchema() ? { $inc: { courseRevision: 1 } } : {}),
+          },
+        );
+        if (!result.matchedCount) {
+          const repeated = await this.records.requests.findOne({
+            _id: oid(requestId),
+            sourceApplicationId: row._id,
+            handoffHistory: {
+              $elemMatch: {
+                operationId: operation.key,
+                revision: next.revision,
+              },
+            },
+          });
+          if (!repeated) applicationError(409, 'application_version_conflict');
+        }
+      }
+    }
+    await this.applications
+      .updateOne(
+        {
+          _id: row._id,
+          'lifecycleOperation.key': operation.key,
+          'lifecycleOperation.generation': operation.generation,
+          'lifecycleOperation.phase': 'issues_closed',
+          'handoff.revision': previous.revision,
+        },
+        { $set: { handoff: next }, $inc: { editRevision: 1 } },
+      )
+      .exec();
+  }
+
   async linkedRequest(id: string) {
     if (!rawId(id)) return null;
     return this.records.requests.findOne({
@@ -823,6 +953,13 @@ export class ApplicationHandoffService
       rawId(request.sourceApplicationId),
     );
     const handoff = application.handoff;
+    // Accepted therapy retains its independent access after the source is hidden.
+    if (
+      (application.trash || application.lifecycleOperation) &&
+      handoff?.state !== 'accepted'
+    ) {
+      throw new NotFoundException();
+    }
     const reservation = application.reservation;
     if (
       handoff?.requestId !== String(request._id) ||
@@ -858,6 +995,15 @@ export class ApplicationHandoffService
   ) {
     const application = await this.visibleLinked(request, actor, selection);
     const previous = application.handoff;
+    if (
+      application.trash ||
+      application.lifecycleOperation ||
+      application.writeAttempt ||
+      application.registrationWrite ||
+      application.replyOperation ||
+      application.deliveryOperation
+    )
+      throw new ConflictException({ statusCode: 409, code: 'handoff_busy' });
     if (application.reservation) {
       const reservation = application.reservation;
       if (

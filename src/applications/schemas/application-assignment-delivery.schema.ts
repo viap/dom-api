@@ -20,6 +20,11 @@ export class ApplicationAssignmentDelivery {
   @Prop({ required: true }) expiresAt: Date;
   @Prop() grantedAt?: Date;
   @Prop({ type: Object }) result?: DeliveryResult;
+  @Prop({ select: false }) reportAppliedAt?: Date;
+  @Prop({ type: Object, select: false }) reconciliation?: Record<
+    string,
+    unknown
+  >;
 }
 
 export type ApplicationAssignmentDeliveryDocument =
@@ -27,3 +32,9 @@ export type ApplicationAssignmentDeliveryDocument =
 export const applicationAssignmentDeliverySchema = SchemaFactory.createForClass(
   ApplicationAssignmentDelivery,
 );
+applicationAssignmentDeliverySchema.index({ applicationId: 1, _id: 1 });
+applicationAssignmentDeliverySchema.index({
+  expiresAt: 1,
+  'result.outcome': 1,
+});
+applicationAssignmentDeliverySchema.index({ reportAppliedAt: 1, updatedAt: 1 });

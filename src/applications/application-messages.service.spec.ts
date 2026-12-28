@@ -1,4 +1,5 @@
 import { ApplicationMessagesService } from './application-messages.service';
+import { Logger } from '@nestjs/common';
 import { Types } from 'mongoose';
 import {
   ApplicationMessageDirection,
@@ -46,7 +47,7 @@ describe('ApplicationMessagesService', () => {
   };
 
   let messageModel: Record<string, jest.Mock>;
-  let applicationModel: Record<string, jest.Mock>;
+  let applicationModel: Record<string, any>;
   let telegramContactService: Record<string, jest.Mock>;
   let usersService: Record<string, jest.Mock>;
   let notificationRoutesService: { resolveAudience: jest.Mock };
@@ -67,7 +68,17 @@ describe('ApplicationMessagesService', () => {
       updateMany: jest.fn(),
       updateOne: jest.fn(),
     };
-    applicationModel = { find: jest.fn(), findById: jest.fn() };
+    applicationModel = {
+      find: jest.fn(),
+      findOne: jest.fn(),
+      db: {
+        db: {
+          collection: () => ({
+            updateOne: jest.fn().mockResolvedValue({ matchedCount: 1 }),
+          }),
+        },
+      },
+    };
     telegramContactService = {
       getIdentityForMessaging: jest.fn(),
       findIdentityForReply: jest.fn(),
@@ -111,7 +122,7 @@ describe('ApplicationMessagesService', () => {
   });
 
   function mockApplicationLookup(value = application) {
-    applicationModel.findById.mockReturnValue({
+    applicationModel.findOne.mockReturnValue({
       lean: jest.fn().mockReturnValue({
         exec: jest.fn().mockResolvedValue(value),
       }),
@@ -156,10 +167,119 @@ describe('ApplicationMessagesService', () => {
     expect(result.status).toBe(ApplicationMessageStatus.Pending);
   });
 
-  it('atomically claims pending delivery for the verified private chat', async () => {
-    messageModel.updateMany.mockReturnValue({
-      exec: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
+  it('Продвигает проход истёкших сообщений после 100 отказов и возвращается к началу', async () => {
+    const rows = Array.from({ length: 101 }, () => ({
+      _id: new Types.ObjectId(),
+      claimedAt: new Date(0),
+    }));
+    messageModel.find.mockImplementation((filter) => {
+      const after = filter._id?.$gt;
+      const batch = rows
+        .filter((row) => !after || String(row._id) > String(after))
+        .slice(0, 100);
+      return {
+        sort() {
+          return this;
+        },
+        limit() {
+          return this;
+        },
+        lean() {
+          return this;
+        },
+        exec: async () => batch,
+      };
     });
+    messageModel.updateOne.mockImplementation((filter) => ({
+      exec: async () => {
+        if (!filter._id.equals(rows[100]._id)) throw new Error('synthetic');
+        return { matchedCount: 1 };
+      },
+    }));
+    const diagnostics = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    try {
+      await service.sweepExpired();
+      await service.sweepExpired();
+      expect(messageModel.updateOne).toHaveBeenCalledTimes(101);
+      expect(messageModel.updateOne).toHaveBeenLastCalledWith(
+        expect.objectContaining({ _id: rows[100]._id }),
+        expect.any(Object),
+      );
+      await service.sweepExpired();
+      await service.sweepExpired();
+      expect(messageModel.find.mock.calls[3][0]._id).toBeUndefined();
+    } finally {
+      diagnostics.mockRestore();
+    }
+  });
+
+  it.each([false, true])(
+    'Закрывает курсор выдачи и пропускает 100 занятых заявок; отказ=%s',
+    async (fail) => {
+      const candidates = Array.from({ length: 101 }, () => ({
+        ...outbound,
+        _id: new Types.ObjectId(),
+        applicationId: new Types.ObjectId(),
+      }));
+      const cursor = {
+        async *[Symbol.asyncIterator]() {
+          yield* candidates;
+        },
+        close: jest.fn(async () => undefined),
+      };
+      jest.spyOn(service, 'sweepExpired').mockResolvedValue(undefined);
+      messageModel.find.mockReturnValue({
+        sort: () => ({ cursor: () => cursor }),
+      });
+      telegramContactService.getIdentityForMessaging.mockResolvedValue(
+        identity,
+      );
+      applicationModel.db.db.collection = () => ({
+        updateOne: async (filter) => ({
+          matchedCount: filter._id.equals(candidates[100].applicationId)
+            ? 1
+            : 0,
+        }),
+      });
+      messageModel.findOneAndUpdate.mockReturnValue({
+        exec: async () => {
+          if (fail) throw new Error('synthetic');
+          return candidates[100];
+        },
+      });
+      if (fail)
+        await expect(service.claimNext({} as any)).rejects.toThrow('synthetic');
+      else
+        expect((await service.claimNext({} as any)).message.id).toBe(
+          String(candidates[100]._id),
+        );
+      expect(messageModel.findOneAndUpdate).toHaveBeenCalledTimes(1);
+      expect(cursor.close).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('atomically claims pending delivery for the verified private chat', async () => {
+    messageModel.find
+      .mockReturnValueOnce({
+        sort: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnValue({
+          lean: jest
+            .fn()
+            .mockReturnValue({ exec: jest.fn().mockResolvedValue([]) }),
+        }),
+      })
+      .mockReturnValueOnce({
+        sort: jest.fn().mockReturnValue({
+          cursor: () => ({
+            async *[Symbol.asyncIterator]() {
+              yield outbound;
+            },
+            close: jest.fn(async () => undefined),
+          }),
+        }),
+      });
     messageModel.findOneAndUpdate.mockReturnValue({
       exec: jest.fn().mockResolvedValue({
         ...outbound,
@@ -178,17 +298,15 @@ describe('ApplicationMessagesService', () => {
       privateChatId: '42',
       text: 'DOM — Editor Jane\n\nHello',
     });
-    expect(messageModel.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: ApplicationMessageStatus.Sending,
-        claimedAt: { $lt: expect.any(Date) },
-      }),
-      expect.objectContaining({
-        $set: expect.objectContaining({
-          status: ApplicationMessageStatus.Unknown,
-          deliveryErrorCode: 'delivery_lease_expired',
-        }),
-      }),
+    expect(messageModel.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: messageId, status: ApplicationMessageStatus.Pending },
+      {
+        $set: {
+          status: ApplicationMessageStatus.Sending,
+          claimedAt: expect.any(Date),
+        },
+      },
+      { new: true },
     );
   });
 
@@ -198,7 +316,7 @@ describe('ApplicationMessagesService', () => {
       exec: jest.fn().mockResolvedValue({ modifiedCount: 1 }),
     });
 
-    await service.onModuleInit();
+    await service.onApplicationBootstrap();
 
     expect(messageModel.updateMany).toHaveBeenNthCalledWith(
       1,
@@ -220,6 +338,23 @@ describe('ApplicationMessagesService', () => {
         },
       },
     );
+  });
+
+  it('starts the recovery timer even when the initial sweep fails', async () => {
+    jest.useFakeTimers();
+    (messageModel as any).db = { db: {} };
+    const sweep = jest
+      .spyOn(service, 'sweep')
+      .mockRejectedValueOnce(new Error('synthetic_startup_failure'))
+      .mockResolvedValue(undefined);
+    try {
+      await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(sweep).toHaveBeenCalledTimes(2);
+    } finally {
+      await service.onApplicationShutdown();
+      jest.useRealTimers();
+    }
   });
 
   it('accepts an authoritative late sent report while messaging is disabled', async () => {
@@ -447,8 +582,8 @@ describe('ApplicationMessagesService', () => {
       ]),
     );
     expect(
-      messageModel.aggregate.mock.calls[0][0][1].$group.outboundCount.$sum
-        .$cond[0],
+      messageModel.aggregate.mock.calls[0][0].find((stage: any) => stage.$group)
+        .$group.outboundCount.$sum.$cond[0],
     ).toEqual({
       $and: [
         {
@@ -603,12 +738,19 @@ describe('ApplicationMessagesService', () => {
     expect(result.applicantDisplayName).toBe('Telegram Name');
   });
 
-  it('stores a reply once and notifies current configured recipients without reply text', async () => {
+  it('stores a pending reply once without waiting for configured notification recipients', async () => {
     telegramContactService.findIdentityForReply.mockResolvedValue(identity);
     messageModel.findOne
       .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(outbound) })
-      .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(null) });
-    messageModel.create.mockResolvedValue({});
+      .mockReturnValueOnce({
+        select: jest
+          .fn()
+          .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
+      });
+    messageModel.create.mockImplementation(async (value) => ({
+      ...value,
+      _id: messageId,
+    }));
     mockApplicationLookup();
     notificationRoutesService.resolveAudience.mockResolvedValue({
       mode: 'configured',
@@ -640,15 +782,15 @@ describe('ApplicationMessagesService', () => {
         text: 'Applicant reply',
       }),
     );
-    expect(notificationsService.create).toHaveBeenCalledWith(
+    expect(messageModel.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        roles: ['admin', 'editor'],
-        recipients: [senderId, '507f1f77bcf86cd799439098'],
+        replyEffect: 'pending',
+        replyAddress: { kind: 'native', value: '100' },
+        replySourceId: messageId,
       }),
     );
-    expect(
-      JSON.stringify(notificationsService.create.mock.calls[0][0]),
-    ).not.toContain('Applicant reply');
+    expect(notificationsService.create).not.toHaveBeenCalled();
+    expect(notificationRoutesService.resolveAudience).not.toHaveBeenCalled();
   });
 
   it('accepts a selected owned thread without requiring native Reply', async () => {
@@ -659,8 +801,15 @@ describe('ApplicationMessagesService', () => {
           exec: jest.fn().mockResolvedValue(outbound),
         }),
       })
-      .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(null) });
-    messageModel.create.mockResolvedValue({});
+      .mockReturnValueOnce({
+        select: jest
+          .fn()
+          .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
+      });
+    messageModel.create.mockImplementation(async (value) => ({
+      ...value,
+      _id: messageId,
+    }));
     mockApplicationLookup();
     notificationsService.create.mockResolvedValue({ _id: 'notification' });
 
@@ -690,18 +839,20 @@ describe('ApplicationMessagesService', () => {
     );
   });
 
-  it('stores a reply but skips notification creation when routing is unavailable', async () => {
+  it('stores a native reply for asynchronous routing without resolving the audience inline', async () => {
     telegramContactService.findIdentityForReply.mockResolvedValue(identity);
     messageModel.findOne
       .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(outbound) })
-      .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(null) });
-    messageModel.create.mockResolvedValue({});
+      .mockReturnValueOnce({
+        select: jest
+          .fn()
+          .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
+      });
+    messageModel.create.mockImplementation(async (value) => ({
+      ...value,
+      _id: messageId,
+    }));
     mockApplicationLookup();
-    notificationRoutesService.resolveAudience.mockResolvedValue({
-      mode: 'unavailable',
-      reason: 'no_linked_admin_fallback',
-    });
-
     await expect(
       service.receiveReply({
         apiClient: { name: 'domBot', password: 'bot-secret' },
@@ -717,49 +868,41 @@ describe('ApplicationMessagesService', () => {
       applicationId,
     });
 
+    expect(messageModel.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyEffect: 'pending',
+        replyAddress: { kind: 'native', value: '100' },
+        replySourceId: outbound._id,
+      }),
+    );
+    expect(notificationRoutesService.resolveAudience).not.toHaveBeenCalled();
     expect(notificationsService.create).not.toHaveBeenCalled();
   });
 
-  it('resolves current routing settings independently for each reply notification', async () => {
+  it('does not acknowledge an unconfirmed insert when the unique-key reread is empty', async () => {
     mockApplicationLookup();
-    notificationRoutesService.resolveAudience
-      .mockResolvedValueOnce({
-        mode: 'configured',
-        roles: ['admin', 'editor'],
-        recipientIds: ['first-recipient'],
-        routeRevision: 2,
-      })
-      .mockResolvedValueOnce({
-        mode: 'configured',
-        roles: ['admin', 'editor'],
-        recipientIds: ['second-recipient'],
-        routeRevision: 3,
+    telegramContactService.findIdentityForReply.mockResolvedValue(identity);
+    messageModel.findOne
+      .mockReturnValueOnce({ exec: jest.fn().mockResolvedValue(outbound) })
+      .mockReturnValue({
+        select: jest
+          .fn()
+          .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) }),
       });
-    notificationsService.create.mockResolvedValue({ _id: 'notification' });
-
-    const target = service as unknown as {
-      createReplyNotification: (id: string) => Promise<void>;
-    };
-    await target.createReplyNotification(applicationId);
-    await target.createReplyNotification(applicationId);
-
-    expect(notificationRoutesService.resolveAudience).toHaveBeenNthCalledWith(
-      1,
-      ApplicationFormType.General,
+    messageModel.create.mockRejectedValue(
+      new Error('synthetic_insert_failure'),
     );
-    expect(notificationRoutesService.resolveAudience).toHaveBeenNthCalledWith(
-      2,
-      ApplicationFormType.General,
-    );
-    expect(notificationsService.create.mock.calls[0][0].recipients).toEqual([
-      'first-recipient',
-    ]);
-    expect(notificationsService.create.mock.calls[1][0].recipients).toEqual([
-      'second-recipient',
-    ]);
-    expect(notificationsService.create.mock.calls).not.toContainEqual([
-      expect.objectContaining({ recipients: [] }),
-    ]);
+    await expect(
+      service.receiveReply({
+        apiClient: { name: 'domBot', password: 'bot-secret' },
+        privateChatId: '42',
+        telegramUserId: '42',
+        telegramMessageId: 1001,
+        replyToTelegramMessageId: 100,
+        text: 'Synthetic unconfirmed',
+      }),
+    ).rejects.toThrow('synthetic_insert_failure');
+    expect(notificationsService.create).not.toHaveBeenCalled();
   });
 
   it('rejects a selected thread that has no official outbound message', async () => {
@@ -794,5 +937,34 @@ describe('ApplicationMessagesService', () => {
       }),
     ).resolves.toEqual({ accepted: false });
     expect(telegramContactService.findIdentityForReply).not.toHaveBeenCalled();
+  });
+});
+
+describe('ApplicationMessagesService shutdown drain', () => {
+  it('waits for recovery before connections can close', async () => {
+    let release: () => void;
+    const service: any = Object.assign(
+      Object.create(ApplicationMessagesService.prototype),
+      {
+        recovery: new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+      },
+    );
+    let stopped = false;
+    const shutdown = service.beforeApplicationShutdown().then(() => {
+      stopped = true;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(stopped).toBe(false);
+      release();
+      await shutdown;
+      await service.onApplicationShutdown();
+      expect(stopped).toBe(true);
+    } finally {
+      release();
+      await shutdown;
+    }
   });
 });

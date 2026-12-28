@@ -1,6 +1,19 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { ApplicationFormType } from '@/applications/enums/application-form-type.enum';
+import {
+  buildApplicationAdminUrl,
+  formatApplicationNotification,
+  formatApplicationReplyNotification,
+} from '@/applications/application-notification';
+import { NotificationTypes } from './enums/notification-types.enum';
+import { applicationError } from '@/applications/application-inbox-policy';
 import { InjectModel } from '@nestjs/mongoose';
-import mongoose, { QueryFilter, Model } from 'mongoose';
+import mongoose, { QueryFilter, Model, Types } from 'mongoose';
+import {
+  runDeliveryOperation,
+  recoverDeliveryOperations,
+  isolateDeliveryRecovery,
+} from '@/applications/application-delivery-operation';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { Role } from '@/roles/enums/roles.enum';
 import { valueToObjectId } from '@/common/utils/value-to-object-id';
@@ -75,6 +88,143 @@ function hasReceived(notification: AudienceNotification, userId: string) {
   return notification.received.some((item) => toId(item) === userId);
 }
 
+function notificationTextLinks(text?: string): string[] {
+  if (typeof text !== 'string') return [];
+  // Bot renders [label](url) even when the next label immediately follows.
+  const prose = text.replace(/\]\((https?:\/\/[^\s()]+)\)/gi, ' $1 ');
+  return (prose.match(/\bhttps?:\/\/[^\s<>"'«»“”‘’]+/gi) ?? []).map((url) => {
+    // Trim prose only. Explicit entity targets and encoded bytes are exact.
+    let end = url.length;
+    while (end && /[.,;:!?…)\]}]/u.test(url[end - 1])) end--;
+    return url.slice(0, end);
+  });
+}
+
+type ApplicationLinkSource = Pick<
+  CreateNotificationDto,
+  'title' | 'message' | 'messageEntities'
+> & {
+  type?: NotificationTypes;
+  applicationEvent?: Notification['applicationEvent'];
+};
+
+function isFormattedApplicationEvent(data: ApplicationLinkSource): boolean {
+  const event = data.applicationEvent;
+  if (
+    data.type !== NotificationTypes.MESSAGE ||
+    event?.version !== 1 ||
+    !(event.applicationId instanceof Types.ObjectId) ||
+    !validateObjectId(event.eventId) ||
+    !['creation', 'reply'].includes(event.kind) ||
+    (event.kind === 'creation' &&
+      event.eventId !== String(event.applicationId)) ||
+    typeof data.message !== 'string' ||
+    !Array.isArray(data.messageEntities)
+  )
+    return false;
+
+  // The private marker alone does not establish formatter provenance. Custom
+  // and legacy text must retain full scanning, even with an arbitrary marker.
+  const entities = data.messageEntities;
+  const applicationLink = entities.find(
+    (entity) =>
+      entity?.type === 'text_link' &&
+      data.message.slice(entity.offset, entity.offset + entity.length) ===
+        'Открыть заявку',
+  );
+  if (applicationLink?.type !== 'text_link') return false;
+  try {
+    const applicationUrl = new URL(applicationLink.url);
+    if (
+      !['http:', 'https:'].includes(applicationUrl.protocol) ||
+      applicationLink.url !==
+        buildApplicationAdminUrl(
+          applicationUrl.origin,
+          String(event.applicationId),
+        )
+    )
+      return false;
+    const lines = data.message.split('\n');
+    const name = lines[event.kind === 'reply' ? 1 : 3];
+    if (!name?.startsWith('Имя: ')) return false;
+    const input = {
+      applicantName: name.slice('Имя: '.length),
+      applicationUrl: applicationLink.url,
+    };
+    const candidates =
+      event.kind === 'reply'
+        ? [formatApplicationReplyNotification(input)]
+        : Object.values(ApplicationFormType).map((formType) =>
+            formatApplicationNotification({
+              ...input,
+              formType,
+              publicWebOrigin: applicationUrl.origin,
+              targetTitle: lines[4]?.replace(/^(Программа|Мероприятие): /u, ''),
+            }),
+          );
+    return candidates.some(
+      (candidate) =>
+        candidate.message === data.message &&
+        candidate.messageEntities.every((expected) =>
+          entities.some(
+            (entity) =>
+              entity?.type === 'text_link' &&
+              entity.url === expected.url &&
+              entity.offset === expected.offset &&
+              entity.length === expected.length,
+          ),
+        ),
+    );
+  } catch {
+    return false; // Malformed provenance retains conservative scanning.
+  }
+}
+
+export function applicationLinks(
+  data: ApplicationLinkSource,
+): Types.ObjectId[] {
+  const ids = new Set<string>();
+  const urls = [
+    ...(Array.isArray(data.messageEntities) ? data.messageEntities : []).map(
+      (entity) => {
+        if (!entity || typeof entity !== 'object') return;
+        // Hydrated subdocuments expose absent schema paths through `in` too.
+        // Old records may have a target but no discriminator.
+        if ('url' in entity && typeof entity.url === 'string' && entity.url)
+          return entity.url;
+        if (entity.type === 'url' && typeof data.message === 'string') {
+          const value = data.message.slice(
+            entity.offset,
+            entity.offset + entity.length,
+          );
+          // Telegram accepts schemeless host/path only in url entities.
+          return /^(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?[/?]/i.test(value)
+            ? `http://${value}`
+            : value;
+        }
+      },
+    ),
+    ...notificationTextLinks(data.title),
+    ...(isFormattedApplicationEvent(data)
+      ? []
+      : notificationTextLinks(data.message)),
+  ];
+  for (const value of urls) {
+    if (typeof value !== 'string') continue;
+    try {
+      const url = new URL(value);
+      if (!['http:', 'https:'].includes(url.protocol)) continue;
+      for (const parameter of url.searchParams.getAll('applicationId')) {
+        const id = validateObjectId(parameter);
+        if (id) ids.add(String(new Types.ObjectId(id)));
+      }
+    } catch {
+      /* Non-link entities cannot introduce an application reference. */
+    }
+  }
+  return [...ids].sort().map((id) => new Types.ObjectId(id));
+}
+
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
@@ -88,8 +238,32 @@ export class NotificationsService {
     return this.notificationModel.find().populate(submodels).exec();
   }
 
+  // A derived reason belongs only to the Admin history. Never serialize
+  // raw application references, grant state or event ownership.
+  async getAdminHistory() {
+    const rows = await this.notificationModel
+      .find()
+      .select('+dispatchClosed')
+      .populate(submodels)
+      .exec();
+    return rows.map((row) => {
+      const item = row.toJSON();
+      if (!row.dispatchClosed) return item;
+      return {
+        ...item,
+        status: NotificationStatuses.INACTIVE,
+        deliveryRestriction: {
+          code: 'application_dispatch_closed',
+          canResume: false,
+        },
+      };
+    });
+  }
+
   async getById(id: string): Promise<NotificationDocument> {
-    return this.notificationModel.findById(id).populate(submodels).exec();
+    const validId = validateObjectId(id);
+    if (!validId) return null;
+    return this.notificationModel.findById(validId).populate(submodels).exec();
   }
 
   async getAllActive(
@@ -103,6 +277,7 @@ export class NotificationsService {
           {
             // NOTICE: only active notifications
             status: { $eq: NotificationStatuses.ACTIVE },
+            dispatchClosed: { $ne: true },
           },
           {
             // NOTICE: only events that have occurred
@@ -195,16 +370,80 @@ export class NotificationsService {
           : undefined,
       };
 
-      return await this.notificationModel.create(newNotificationData);
+      const applicationReferences = applicationLinks(newNotificationData);
+      if (!applicationReferences.length)
+        return this.notificationModel.create(newNotificationData);
+      const _id = new Types.ObjectId();
+      return this.withApplicationReferences(
+        applicationReferences,
+        'notification_custom',
+        { notificationId: String(_id) },
+        () =>
+          this.notificationModel.create({
+            ...newNotificationData,
+            _id,
+            applicationReferences,
+          }),
+      );
     }
 
     return false;
+  }
+
+  // Trusted server-only entry point. Public DTO/Joi deliberately cannot set
+  // event ownership, replace an event's audience or reopen its dispatch.
+  async createApplicationEvent(
+    data: CreateNotificationDto,
+    event: {
+      version: 1;
+      kind: 'creation' | 'reply';
+      eventId: string;
+      applicationId: Types.ObjectId;
+    },
+  ): Promise<NotificationDocument | false> {
+    const result = joiCreateNotificationSchema.validate(data);
+    if (result.error || !data.recipients?.length) return false;
+    const parent = await this.notificationModel.db
+      .collection('applications')
+      .findOne({
+        _id: event.applicationId,
+        trash: null,
+        intakePending: { $exists: false },
+        'deliveryOperation.kind': 'notification',
+        'deliveryOperation.command.kind': event.kind,
+        'deliveryOperation.command.eventId': event.eventId,
+      });
+    if (!parent) return false;
+    const query = {
+      'applicationEvent.kind': event.kind,
+      'applicationEvent.eventId': event.eventId,
+    };
+    const existing = await this.notificationModel.findOne(query).exec();
+    if (existing) return existing;
+    const startsAt = parseDateValue(result.value.startsAt) ?? new Date();
+    try {
+      return await this.notificationModel.create({
+        ...result.value,
+        startsAt,
+        finishAt:
+          parseDateValue(result.value.finishAt) ??
+          new Date(startsAt.getTime() + NOTIFICATION_DAYS_LIFETIME * 86400000),
+        recipients: result.value.recipients.map(valueToObjectId),
+        applicationEvent: event,
+        dispatchClosed: false,
+      });
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+      return await this.notificationModel.findOne(query).exec();
+    }
   }
 
   async update(
     id: string,
     updateData: UpdateNotificationDto,
   ): Promise<NotificationDocument | false> {
+    const validId = validateObjectId(id);
+    if (!validId) return false;
     const validationResult = joiUpdateNotificationSchema.validate(updateData);
 
     if (!validationResult.error) {
@@ -226,9 +465,55 @@ export class NotificationsService {
           ? updatePayload.received.map(valueToObjectId)
           : undefined;
 
-      return this.notificationModel
-        .findByIdAndUpdate(id, { ...updatePayload, recipients, received })
+      const existing = await this.notificationModel
+        .findOne({ _id: validId, applicationEvent: { $exists: false } })
+        .select('+applicationReferences +dispatchClosed')
+        .lean()
         .exec();
+      if (!existing) return false;
+      // Bot can hold an old copy until its grant arrives. A new dispatch
+      // must have a different ID, even after the application is restored.
+      if (
+        existing.dispatchClosed &&
+        updatePayload.status === NotificationStatuses.ACTIVE
+      )
+        applicationError(409, 'application_dispatch_closed');
+      const references = [
+        ...(existing.applicationReferences ?? []),
+        ...applicationLinks(existing),
+        ...applicationLinks({ ...existing, ...updatePayload }),
+      ];
+      const write = () =>
+        this.notificationModel
+          .findOneAndUpdate(
+            {
+              _id: validId,
+              applicationEvent: { $exists: false },
+              dispatchClosed: existing.dispatchClosed ?? { $ne: true },
+            },
+            {
+              ...updatePayload,
+              ...(existing.dispatchClosed
+                ? { status: NotificationStatuses.INACTIVE }
+                : {}),
+              recipients,
+              received,
+              ...(references.length
+                ? {
+                    $addToSet: { applicationReferences: { $each: references } },
+                  }
+                : {}),
+            },
+          )
+          .exec();
+      return references.length
+        ? this.withApplicationReferences(
+            references,
+            'notification_custom',
+            { notificationId: id },
+            write,
+          )
+        : write();
     }
 
     return false;
@@ -244,9 +529,49 @@ export class NotificationsService {
     // NOTICE: the user must still be in the audience by current roles.
     const notification = await this.notificationModel
       .findById(validNotificationId)
+      .select('+applicationEvent +dispatchClosed +applicationReferences')
       .exec();
-    if (!notification || !isNotificationAudience(notification, user)) {
+    if (
+      !notification ||
+      notification.dispatchClosed ||
+      !isNotificationAudience(notification, user)
+    ) {
       return false;
+    }
+
+    const linkedIds = [
+      ...(notification.applicationEvent
+        ? [notification.applicationEvent.applicationId]
+        : []),
+      ...(notification.applicationReferences ?? []),
+      ...applicationLinks(notification),
+    ];
+    if (linkedIds.length) {
+      const ids = linkedIds;
+      const result = await this.withApplicationReferences(
+        ids,
+        'notification_dispatch',
+        {
+          notificationId: validNotificationId,
+          userId: String(user._id),
+        },
+        async () => {
+          const granted = await this.notificationModel.collection.updateOne(
+            {
+              _id: notification._id,
+              dispatchClosed: { $ne: true },
+              received: { $ne: user._id },
+            },
+            { $addToSet: { received: user._id } },
+          );
+          return granted.modifiedCount === 1;
+        },
+      );
+      if (result)
+        await isolateDeliveryRecovery('notification_status', () =>
+          this.updateNotificationStatus(validNotificationId),
+        );
+      return result;
     }
 
     // NOTICE: add user to received list; the filter makes the claim atomic.
@@ -254,6 +579,7 @@ export class NotificationsService {
       .findOneAndUpdate(
         {
           _id: validNotificationId,
+          dispatchClosed: { $ne: true },
           received: {
             $not: { $elemMatch: { $eq: user._id } },
           },
@@ -274,7 +600,9 @@ export class NotificationsService {
   }
 
   async updateNotificationStatus(notificationId: string) {
-    const notification = await this.notificationModel.findById(notificationId);
+    const validId = validateObjectId(notificationId);
+    if (!validId) return;
+    const notification = await this.notificationModel.findById(validId);
     if (!notification) {
       return;
     }
@@ -290,11 +618,11 @@ export class NotificationsService {
         notification.recipients.length === notification.received.length
       ) {
         isEveryoneWasNotified =
-          notification.recipients
+          [...notification.recipients]
             .sort()
             .map((item) => item.toString())
             .join() ===
-          notification.received
+          [...notification.received]
             .sort()
             .map((item) => item.toString())
             .join();
@@ -302,12 +630,96 @@ export class NotificationsService {
     }
 
     if (isEveryoneWasNotified || isTimeOver) {
-      notification.status = NotificationStatuses.INACTIVE;
-      await notification.save();
+      // A concurrent trash/purge may close or remove this copy after the
+      // authorization. Never save a stale document or recreate a removed one.
+      await this.notificationModel
+        .updateOne(
+          {
+            _id: notification._id,
+            status: notification.status,
+            recipients: notification.recipients,
+            received: notification.received,
+            finishAt: notification.finishAt ?? null,
+          },
+          { $set: { status: NotificationStatuses.INACTIVE } },
+        )
+        .exec();
     }
   }
 
   async remove(id: string): Promise<boolean> {
-    return !!(await this.notificationModel.findByIdAndDelete(id).exec());
+    const validId = validateObjectId(id);
+    if (!validId) return false;
+    return !!(await this.notificationModel
+      .findOneAndDelete({ _id: validId, applicationEvent: { $exists: false } })
+      .exec());
+  }
+
+  async recoverApplicationDispatches() {
+    await recoverDeliveryOperations(
+      this.notificationModel.db.db,
+      ['notification_dispatch', 'notification_custom'],
+      async (_row, operation) => {
+        // addReceived itself is the atomic authorization. Recovery never grants
+        // it again, regardless of whether the original caller saw the response.
+        if (
+          operation.uncertain &&
+          !(await this.notificationModel.collection.findOne({
+            _id: new Types.ObjectId(operation.command.notificationId),
+            ...(operation.kind === 'notification_dispatch'
+              ? { received: new Types.ObjectId(operation.command.userId) }
+              : {}),
+          }))
+        )
+          return false;
+        if (operation.kind === 'notification_dispatch')
+          await isolateDeliveryRecovery('notification_status', () =>
+            this.updateNotificationStatus(operation.command.notificationId),
+          );
+      },
+    );
+  }
+
+  private async withApplicationReferences<T>(
+    ids: Types.ObjectId[],
+    kind: string,
+    command: Record<string, unknown>,
+    write: () => Promise<T>,
+  ): Promise<T | false> {
+    ids = [...new Set(ids.map(String))]
+      .sort()
+      .map((id) => new Types.ObjectId(id));
+    const dispatch = kind === 'notification_dispatch';
+    const next = async (index: number): Promise<T | false> => {
+      if (index === ids.length) return write();
+      const parent = await this.notificationModel.db
+        .collection('applications')
+        .findOne(
+          {
+            _id: ids[index],
+          },
+          { projection: { _id: 1, trash: 1, intakePending: 1 } },
+        );
+      // Only historical dispatch may outlive its parent. New dependencies
+      // require an inbox parent, including after a successful purge.
+      if (!parent && dispatch) return next(index + 1);
+      if (!parent || parent.trash || parent.intakePending !== undefined) {
+        if (dispatch) return false;
+        applicationError(404, 'application_not_found');
+      }
+      const result = await runDeliveryOperation(
+        this.notificationModel.db.db,
+        ids[index],
+        kind,
+        command,
+        () => next(index + 1),
+      );
+      if (!result) {
+        if (dispatch) return false;
+        applicationError(409, 'application_busy');
+      }
+      return result.value;
+    };
+    return next(0);
   }
 }
