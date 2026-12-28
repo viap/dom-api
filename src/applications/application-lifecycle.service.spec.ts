@@ -216,6 +216,7 @@ describe('Дренирование lifecycle до остановки подкл�
         {
           timer: setInterval(() => undefined, 1000),
           sweep,
+          recoveries: new Set<Promise<unknown>>(),
           running: new Map([['command', command]]),
         },
       );
