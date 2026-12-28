@@ -16,6 +16,22 @@ const telegramIdSchema = Joi.string()
   .required();
 const telegramMessageIdSchema = Joi.number().integer().positive().required();
 
+export const reconcileApplicationDeliverySchema = Joi.object({
+  operationId: Joi.string()
+    .guid({ version: ['uuidv4'] })
+    .required(),
+  kind: Joi.string().valid('message', 'assignment').required(),
+  deliveryId: Joi.when('kind', {
+    is: 'message',
+    then: joiObjectId.required(),
+    otherwise: Joi.string()
+      .guid({ version: ['uuidv4'] })
+      .required(),
+  }),
+  expectedDeliveryVersion: Joi.string().min(1).max(2048).required(),
+  basis: Joi.string().valid('sender_stopped_no_retry').required(),
+}).unknown(false);
+
 export const createApplicationMessageSchema =
   Joi.object<CreateApplicationMessageDto>({
     clientMessageId: Joi.string()

@@ -1,3 +1,6 @@
+import { EventRegistrationService } from '@/events/event-registration.service';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import { terminalEditorError } from '@/applications/application-write-attempt';
 import {
   BadRequestException,
   NotFoundException,
@@ -31,6 +34,106 @@ import { ApplicationNotificationRoutesService } from './notification-routing/app
 import { ApplicationHandoffService } from './application-handoff.service';
 import { ApplicationEditorOperation } from './schemas/application-editor-operation.schema';
 
+describe('review regressions: editor admission', () => {
+  it('treats disabled assignments as a terminal planning failure', () => {
+    expect(
+      terminalEditorError(
+        new ServiceUnavailableException({
+          code: 'application_assignments_disabled',
+        }),
+      ),
+    ).toBe('application_assignments_disabled');
+  });
+  it.each([false, true])(
+    'keeps a busy Event retry inside the command (persistent=%s)',
+    async (persistent) => {
+      const service: any = Object.create(ApplicationsService.prototype);
+      const row: any = {
+        _id: new Types.ObjectId(),
+        formType: 'event_registration',
+        status: 'new',
+        notes: [],
+        payload: {},
+      };
+      const query = (value: any) => ({
+        lean: () => ({ exec: async () => value }),
+      });
+      const updateOne = jest.fn((filter, update) => ({
+        exec: async () => {
+          if (!row.writeAttempt) return { matchedCount: 0 };
+          expect(filter).toMatchObject({
+            _id: String(row._id),
+            'writeAttempt.key': row.writeAttempt.key,
+            'writeAttempt.generation': row.writeAttempt.generation,
+            'writeAttempt.owner.token': row.writeAttempt.owner.token,
+            activeSave: null,
+            reservation: null,
+            registrationWrite: null,
+            'writeAttempt.uncertain': { $ne: true },
+          });
+          expect(update).toEqual({ $unset: { writeAttempt: 1 } });
+          delete row.writeAttempt;
+          return { matchedCount: 1 };
+        },
+      }));
+      service.applicationModel = { findById: () => query(row), updateOne };
+      service.prepareEdit = async () => ({ $set: {} });
+      service.handoffs = { planSave: async () => ({}) };
+      service.adminProjection = async (rows: any[]) => rows;
+      let writes = 0;
+      let reservedAttempt: any;
+      service.registrations = {
+        edit: async (
+          _before: any,
+          _after: any,
+          _filter: any,
+          update: any,
+          reserve: boolean,
+        ) => {
+          if (reserve) {
+            row.writeAttempt = update.$set.writeAttempt;
+            reservedAttempt = row.writeAttempt;
+            return row;
+          }
+          writes++;
+          if (persistent || writes === 1)
+            throw new ConflictException({ code: 'application_busy' });
+          row.notes.push(update.$push.notes);
+          delete row.writeAttempt;
+          return row;
+        },
+      };
+      const command = service.update(
+        String(row._id),
+        { note: 'one note' },
+        String(new Types.ObjectId()),
+      );
+      if (persistent) {
+        await expect(command).rejects.toMatchObject({
+          status: 409,
+          response: { code: 'application_busy', retryable: true },
+        });
+        expect(updateOne).toHaveBeenCalledTimes(1);
+        expect(row.notes).toHaveLength(0);
+        expect(row.writeAttempt).toBeUndefined();
+        const rejectedWrites = writes;
+        await service.saveApplication(
+          String(row._id),
+          reservedAttempt.command,
+          reservedAttempt.actorId,
+          reservedAttempt,
+        );
+        expect(writes).toBe(rejectedWrites);
+        expect(row.notes).toHaveLength(0);
+      } else {
+        await command;
+        expect(writes).toBe(2);
+        expect(row.notes).toHaveLength(1);
+      }
+    },
+  );
+});
+
 describe('ApplicationsService', () => {
   let service: ApplicationsService;
 
@@ -51,11 +154,17 @@ describe('ApplicationsService', () => {
   };
 
   const mockSave = jest.fn().mockResolvedValue(mockApplication);
-  const mockInstance = { save: mockSave };
+  const mockInstance = {
+    save: async () => {
+      const value = await mockSave();
+      return { ...value, toObject: () => value };
+    },
+  };
   const mockApplicationModel = Object.assign(
     jest.fn().mockImplementation(() => mockInstance),
     {
       find: jest.fn(),
+      updateOne: jest.fn(),
       countDocuments: jest.fn(),
       findById: jest.fn(),
       findOneAndUpdate: jest.fn(),
@@ -139,6 +248,11 @@ describe('ApplicationsService', () => {
       } as any,
       {} as any,
       mockHandoffs as any,
+      undefined,
+      {
+        publish: async (input: unknown) =>
+          new (mockApplicationModel as any)(input).save(),
+      } as any,
     );
 
   const createServiceWithMessaging = (enabled: boolean) =>
@@ -213,6 +327,9 @@ describe('ApplicationsService', () => {
     mockHandoffs.planSave.mockResolvedValue({});
     mockApplicationModel.mockReset().mockImplementation(() => mockInstance);
     mockApplicationModel.find.mockReset();
+    mockApplicationModel.updateOne.mockReturnValue({
+      exec: async () => ({ modifiedCount: 1 }),
+    });
     mockApplicationModel.countDocuments.mockReset();
     mockApplicationModel.findById.mockReset();
     mockApplicationModel.findOneAndUpdate.mockReset();
@@ -246,6 +363,32 @@ describe('ApplicationsService', () => {
       providers: [
         ApplicationContextResolver,
         ApplicationsService,
+        {
+          provide: EventRegistrationService,
+          useValue: {
+            publish: async (input: unknown) =>
+              new (mockApplicationModel as any)(input).save(),
+            edit: async (
+              _row: unknown,
+              _next: unknown,
+              filter: unknown,
+              update: unknown,
+              reserve: boolean,
+            ) =>
+              reserve
+                ? (
+                    await mockApplicationModel
+                      .updateOne(filter, update, { timestamps: false })
+                      .exec()
+                  ).modifiedCount
+                : mockApplicationModel
+                    .findOneAndUpdate(filter, update, {
+                      new: true,
+                    })
+                    .lean()
+                    .exec(),
+          },
+        },
         {
           provide: getModelToken(ApplicationEditorOperation.name),
           useValue: {},
@@ -328,7 +471,13 @@ describe('ApplicationsService', () => {
 
     await expect(service.countInbox()).resolves.toBe(126);
     expect(mockApplicationModel.countDocuments.mock.calls).toEqual([
-      [{ status: ApplicationStatus.New }],
+      [
+        {
+          status: ApplicationStatus.New,
+          trash: null,
+          intakePending: { $exists: false },
+        },
+      ],
     ]);
     expect(mockApplicationModel.find).not.toHaveBeenCalled();
   });
@@ -351,6 +500,7 @@ describe('ApplicationsService', () => {
       const saved = {
         ...mockApplication,
         formType,
+        schemaVersion: createDto.schemaVersion ?? 1,
         payload,
         applicant: {
           ...mockApplication.applicant,
@@ -364,7 +514,7 @@ describe('ApplicationsService', () => {
         applicant: saved.applicant as any,
       });
 
-      expect(result).toBe(saved);
+      expect(result).toEqual(saved);
       expect(mockNotificationsService.create).toHaveBeenCalledTimes(1);
       expect(mockNotificationsService.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -456,7 +606,7 @@ describe('ApplicationsService', () => {
         applicant: mockApplication.applicant as any,
         payload: { message: 'private payload' },
       }),
-    ).resolves.toBe(mockApplication);
+    ).resolves.toEqual(mockApplication);
 
     expect(mockNotificationsService.create).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalledWith(
@@ -550,7 +700,7 @@ describe('ApplicationsService', () => {
         applicant: mockApplication.applicant as any,
         payload: mockApplication.payload,
       }),
-    ).resolves.toBe(savedWithInvalidRuntimeName);
+    ).resolves.toEqual(savedWithInvalidRuntimeName);
     expect(mockNotificationsService.create).not.toHaveBeenCalled();
     expect(logger.error).toHaveBeenCalledWith(
       `Application notification failed applicationId=${mockApplication._id} stage=format reason=TypeError`,
@@ -574,7 +724,7 @@ describe('ApplicationsService', () => {
           applicant: mockApplication.applicant as any,
           payload: mockApplication.payload,
         }),
-      ).resolves.toBe(mockApplication);
+      ).resolves.toEqual(mockApplication);
     } finally {
       buildUrl.mockRestore();
     }
@@ -606,7 +756,7 @@ describe('ApplicationsService', () => {
         applicant: mockApplication.applicant as any,
         payload: mockApplication.payload,
       }),
-    ).resolves.toBe(mockApplication);
+    ).resolves.toEqual(mockApplication);
   });
 
   it.each([
@@ -631,7 +781,7 @@ describe('ApplicationsService', () => {
           applicant: mockApplication.applicant as any,
           payload: mockApplication.payload,
         }),
-      ).resolves.toBe(mockApplication);
+      ).resolves.toEqual(mockApplication);
 
       expect(logger.error).toHaveBeenCalledTimes(1);
       const logMessage = logger.error.mock.calls[0][0] as string;
@@ -1213,18 +1363,21 @@ describe('ApplicationsService', () => {
       '507f1f77bcf86cd799439099',
     );
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: '507f1f77bcf86cd799439099',
         }),
-        $unset: { source: 1 },
+        $unset: { source: 1, writeAttempt: 1 },
       },
       { new: true },
     );
@@ -1253,14 +1406,18 @@ describe('ApplicationsService', () => {
       mockEventsService.assertRegistrationAvailable,
     ).not.toHaveBeenCalled();
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.not.objectContaining({
           domainId: expect.anything(),
           source: expect.anything(),
@@ -1322,14 +1479,18 @@ describe('ApplicationsService', () => {
     ).not.toHaveBeenCalled();
     expect(mockPeopleService.findOne).not.toHaveBeenCalled();
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.not.objectContaining({
           domainId: expect.anything(),
         }),
@@ -1391,14 +1552,18 @@ describe('ApplicationsService', () => {
 
       expect(findTarget).not.toHaveBeenCalled();
       expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
+        expect.objectContaining({
           _id: mockApplication._id,
           editRevision: null,
           activeSave: null,
           reservation: null,
-        },
+          'writeAttempt.key': expect.any(String),
+          'writeAttempt.generation': 0,
+          intakePending: { $exists: false },
+        }),
         {
           $inc: { editRevision: 1 },
+          $unset: { writeAttempt: 1 },
           $set: expect.objectContaining({ payload: replacementPayload }),
         },
         { new: true },
@@ -1435,14 +1600,18 @@ describe('ApplicationsService', () => {
 
       expect(findTarget).not.toHaveBeenCalled();
       expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
+        expect.objectContaining({
           _id: mockApplication._id,
           editRevision: null,
           activeSave: null,
           reservation: null,
-        },
+          'writeAttempt.key': expect.any(String),
+          'writeAttempt.generation': 0,
+          intakePending: { $exists: false },
+        }),
         {
           $inc: { editRevision: 1 },
+          $unset: { writeAttempt: 1 },
           $set: expect.objectContaining({ payload: replacementPayload }),
         },
         { new: true },
@@ -1489,14 +1658,18 @@ describe('ApplicationsService', () => {
         nextDomainId,
       );
       expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
+        expect.objectContaining({
           _id: mockApplication._id,
           editRevision: null,
           activeSave: null,
           reservation: null,
-        },
+          'writeAttempt.key': expect.any(String),
+          'writeAttempt.generation': 0,
+          intakePending: { $exists: false },
+        }),
         {
           $inc: { editRevision: 1 },
+          $unset: { writeAttempt: 1 },
           $set: expect.objectContaining({
             domainId: nextDomainId,
             payload: { [targetKey]: nextTargetId },
@@ -1546,14 +1719,18 @@ describe('ApplicationsService', () => {
       });
 
       expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
+        expect.objectContaining({
           _id: mockApplication._id,
           editRevision: null,
           activeSave: null,
           reservation: null,
-        },
+          'writeAttempt.key': expect.any(String),
+          'writeAttempt.generation': 0,
+          intakePending: { $exists: false },
+        }),
         {
           $inc: { editRevision: 1 },
+          $unset: { writeAttempt: 1 },
           $set: expect.objectContaining({
             domainId: repairedDomainId,
             source: {
@@ -1600,14 +1777,18 @@ describe('ApplicationsService', () => {
       });
 
       expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-        {
+        expect.objectContaining({
           _id: mockApplication._id,
           editRevision: null,
           activeSave: null,
           reservation: null,
-        },
+          'writeAttempt.key': expect.any(String),
+          'writeAttempt.generation': 0,
+          intakePending: { $exists: false },
+        }),
         {
           $inc: { editRevision: 1 },
+          $unset: { writeAttempt: 1 },
           $set: expect.objectContaining({
             domainId: nextDomainId,
             payload: { [targetKey]: nextTargetId },
@@ -1711,14 +1892,18 @@ describe('ApplicationsService', () => {
       mockApplication.domainId,
     );
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: { personId: nextPersonId },
@@ -1755,14 +1940,18 @@ describe('ApplicationsService', () => {
     await service.update(mockApplication._id, { domainId: nextDomainId });
 
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           domainId: nextDomainId,
           source: {
@@ -1800,14 +1989,18 @@ describe('ApplicationsService', () => {
     await service.update(mockApplication._id, { payload: {} });
 
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: {},
@@ -1838,19 +2031,22 @@ describe('ApplicationsService', () => {
     await service.update(mockApplication._id, { payload: {} });
 
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           payload: {},
         }),
-        $unset: { source: 1 },
+        $unset: { source: 1, writeAttempt: 1 },
       },
       { new: true },
     );
@@ -1885,14 +2081,18 @@ describe('ApplicationsService', () => {
     ).not.toHaveBeenCalled();
     expect(mockDomainsService.getActiveById).not.toHaveBeenCalled();
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           domainId: domainId.toString(),
           payload: { eventId: eventId.toString() },
@@ -1932,14 +2132,18 @@ describe('ApplicationsService', () => {
       mockApplication.domainId,
     );
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           domainId: mockApplication.domainId,
           source: { entityType: 'partner', entityId: nextPartnerId },
@@ -1972,14 +2176,18 @@ describe('ApplicationsService', () => {
 
     expect(mockProgramsService.findOne).not.toHaveBeenCalled();
     expect(mockApplicationModel.findOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         _id: mockApplication._id,
         editRevision: null,
         activeSave: null,
         reservation: null,
-      },
+        'writeAttempt.key': expect.any(String),
+        'writeAttempt.generation': 0,
+        intakePending: { $exists: false },
+      }),
       {
         $inc: { editRevision: 1 },
+        $unset: { writeAttempt: 1 },
         $set: expect.objectContaining({
           source: { utm: { source: 'admin' } },
         }),

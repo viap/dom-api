@@ -3,7 +3,7 @@ import { joiUtcIsoDateTime } from '@/common/schemas/joi.datetime.schema';
 import { joiObjectId } from '@/common/schemas/joi.object-id.schema';
 import { ApplicationStatus } from '../enums/application-status.enum';
 
-export const updateApplicationSchema = Joi.object({
+export const legacyUpdateApplicationSchema = Joi.object({
   operationId: Joi.string().uuid().optional(),
   coordinatorRevision: Joi.number()
     .integer()
@@ -93,3 +93,20 @@ export const updateApplicationSchema = Joi.object({
   .oxor('telegramUsername', 'clarifiedTelegramUsername')
   .with('handoff', ['operationId', 'handoffRevision'])
   .min(1);
+
+export const quickStatusSchema = Joi.object({
+  mode: Joi.string().valid('quick_status').required(),
+  status: Joi.string()
+    .valid(...Object.values(ApplicationStatus))
+    .required(),
+  operationId: Joi.string().uuid().required(),
+  expectedVersion: Joi.string().min(1).max(2048).required(),
+}).unknown(false);
+
+export const updateApplicationSchema = Joi.object().when(
+  Joi.object({ mode: Joi.exist() }).unknown(),
+  {
+    then: quickStatusSchema,
+    otherwise: legacyUpdateApplicationSchema.unknown(false),
+  },
+);

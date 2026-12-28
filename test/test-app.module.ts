@@ -15,6 +15,32 @@ import { TherapyRequestsModule } from '../src/therapy-requests/therapy-requests.
 import { TherapySessionsModule } from '../src/therapy-sessions/therapy-sessions.module';
 import { UsersModule } from '../src/users/users.module';
 
+// Empty Mongo and Mongoose scans for guard tests that start the real
+// background services without connecting to a database.
+export const emptyCursor = {
+  batchSize() {
+    return this;
+  },
+  cursor() {
+    return this;
+  },
+  async *[Symbol.asyncIterator]() {
+    yield* [];
+  },
+  close: async () => undefined,
+  sort() {
+    return this;
+  },
+  limit() {
+    return this;
+  },
+  lean() {
+    return this;
+  },
+  exec: async () => [],
+  toArray: async () => [],
+};
+
 @Module({
   imports: [
     ConfigModule.forRoot({

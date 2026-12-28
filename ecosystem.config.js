@@ -23,8 +23,9 @@ module.exports = {
       out_file: './logs/domApi-out.log',
       log_file: './logs/domApi.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-      // Graceful shutdown
-      kill_timeout: 3000,
+      // Nest must drain in-flight inbox and WebSocket writes before Mongo closes.
+      // A single registration socket timeout already takes up to five seconds.
+      kill_timeout: 30000,
       wait_ready: true,
       listen_timeout: 3000,
       time: true,

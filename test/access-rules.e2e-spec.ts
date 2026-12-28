@@ -16,7 +16,7 @@ import { Psychologist } from '../src/psychologists/schemas/psychologist.schema';
 import { TherapyRequest } from '../src/therapy-requests/schemas/therapy-request.schema';
 import { TherapySession } from '../src/therapy-sessions/schemas/therapy-session.schema';
 import { User } from '../src/users/schemas/user.schema';
-import { TestAppModule } from './test-app.module';
+import { emptyCursor, TestAppModule } from './test-app.module';
 
 // Access rules through the real global and module guards. Models are mocked
 // with chainable queries; only the data the guards look at is modelled.
@@ -81,7 +81,7 @@ function model(handlers: Record<string, (...args: any[]) => unknown> = {}) {
           return {
             db: {
               collection: (name: string) => ({
-                find: () => ({ toArray: async () => [] }),
+                find: () => emptyCursor,
                 findOne: async (filter?: Record<string, unknown>) => {
                   if (name === 'therapyrequests') {
                     if (String(filter?._id) === LINKED_REQUEST_OF_P2) {
@@ -183,7 +183,7 @@ describe('Access rules (e2e)', () => {
       ],
       [TherapySession.name, model()],
       [Application.name, model()],
-      [ApplicationAssignmentDelivery.name, model()],
+      [ApplicationAssignmentDelivery.name, { find: () => emptyCursor }],
       [Notification.name, model()],
       [Booking.name, model()],
       [Company.name, model()],

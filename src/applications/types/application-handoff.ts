@@ -28,6 +28,7 @@ export interface ApplicationHandoff {
     | 'contact_missing'
     | 'revoked'
     | 'closed'
+    | 'trashed'
     | 'deleted';
   psychologistId?: string;
   psychologistName?: string;

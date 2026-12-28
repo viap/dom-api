@@ -11,6 +11,23 @@ export type ApplicationMessageDocument = ApplicationMessage &
 
 @Schema({ timestamps: true, collection: 'application_messages' })
 export class ApplicationMessage {
+  @Prop({ enum: ['pending', 'applied'], select: false })
+  replyEffect?: 'pending' | 'applied';
+
+  @Prop({ type: Object, select: false })
+  replyAddress?: { kind: 'native' | 'selected'; value: string };
+
+  @Prop({ type: mongoose.Schema.Types.ObjectId, select: false })
+  replySourceId?: mongoose.Types.ObjectId;
+
+  @Prop({ type: Object, select: false })
+  notification?: Record<string, unknown>;
+
+  @Prop({ type: Object, select: false })
+  reconciliation?: Record<string, unknown>;
+
+  @Prop({ select: false })
+  replyGeneration?: number;
   @Prop({
     required: true,
     type: mongoose.Schema.Types.ObjectId,
@@ -71,6 +88,12 @@ export const applicationMessageSchema =
 
 applicationMessageSchema.index({ applicationId: 1, createdAt: 1 });
 applicationMessageSchema.index({ status: 1, createdAt: 1 });
+applicationMessageSchema.index({ applicationId: 1, _id: 1 });
+// Expiry pages sort by _id across both old and missing claim timestamps.
+applicationMessageSchema.index({ status: 1, _id: 1, claimedAt: 1 });
+applicationMessageSchema.index({ replyEffect: 1, createdAt: 1, _id: 1 });
+applicationMessageSchema.index({ replyEffect: 1, _id: 1 });
+applicationMessageSchema.index({ 'notification.state': 1, _id: 1 });
 applicationMessageSchema.index({
   telegramIdentityId: 1,
   applicationId: 1,

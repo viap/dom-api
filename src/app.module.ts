@@ -4,7 +4,10 @@ import { APP_INTERCEPTOR } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { TimezoneInterceptor } from './common/interceptors/timezone.interceptor';
 import { assertRequiredAuthEnv } from './common/utils/required-auth-env';
-import { MongooseModule } from '@nestjs/mongoose';
+import {
+  MongoConnectionsModule,
+  mongoConnectionInput,
+} from '@/events/registration-connection';
 import { mongoRuntimeOptions } from './mongo-runtime-options';
 import { ApiClientsModule } from './api-clients/api-clients.module';
 import { ApplicationsModule } from './applications/applications.module';
@@ -46,7 +49,9 @@ import { ApplicationMessagingPolicyModule } from './common/application-messaging
         limit: 300,
       },
     ]),
-    MongooseModule.forRoot(process.env.MONGO_URL, mongoRuntimeOptions()),
+    MongoConnectionsModule.forRoot(
+      mongoConnectionInput(process.env.MONGO_URL, mongoRuntimeOptions()),
+    ),
     UsersModule,
     AuthModule,
     ApiClientsModule,

@@ -1,28 +1,45 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
-  OnModuleInit,
+  OnApplicationBootstrap,
+  OnApplicationShutdown,
+  BeforeApplicationShutdown,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import {
+  inboxApplication,
+  publishedApplication,
+  applicationError,
+} from '@/applications/application-inbox-policy';
+import {
+  runDeliveryOperation,
+  recoverDeliveryOperations,
+  isolateDeliveryRecovery,
+} from '@/applications/application-delivery-operation';
+import { applyPendingApplicationReply } from '@/applications/application-message-recovery';
+import {
+  finishApplicationNotification,
+  initializeApplicationNotification,
+  deliveryVersion,
+  assignmentCollection,
+} from '@/applications/application-delivery-lifecycle';
+import { ReconcileApplicationDeliveryDto } from '@/applications/dto/application-message.dto';
 import { ApplicationMessagingPolicyService } from '@/common/application-messaging/application-messaging-policy.service';
 import { UserContext } from '@/common/user-context/user-context.interface';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { parsePublicWebUrl } from '@/common/utils/web-origin';
-import { NotificationTypes } from '@/notifications/enums/notification-types.enum';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { TelegramContactService } from '@/telegram-contact/telegram-contact.service';
 import { UsersService } from '@/users/users.service';
-import {
-  buildApplicationAdminUrl,
-  formatApplicationReplyNotification,
-} from './application-notification';
+import { Role } from '@/roles/enums/roles.enum';
 import {
   ClaimApplicationMessageDto,
   CreateApplicationMessageDto,
@@ -43,8 +60,64 @@ import { PreferredContactType } from './types/preferred-contact.type';
 import { ApplicationNotificationRoutesService } from './notification-routing/application-notification-routes.service';
 
 const DELIVERY_LEASE_MS = 2 * 60 * 1000;
-const MAX_CLAIM_SKIPS = 5;
 const APPLICATION_THREAD_PAGE_SIZE = 10;
+
+export type MessageRecoveryQueue =
+  | 'reply_parents'
+  | 'pending_replies'
+  | 'creation_notifications'
+  | 'reply_notifications'
+  | 'expired_messages';
+
+// Share the complete page with explain tests, including the source policy.
+export function messageRecoveryPage(
+  name: MessageRecoveryQueue,
+  after?: Types.ObjectId,
+  now = new Date(),
+) {
+  const queues = {
+    reply_parents: {
+      collection: 'applications',
+      filter: {
+        ...publishedApplication(),
+        replyOperation: { $exists: true, $ne: null },
+      },
+    },
+    pending_replies: {
+      collection: 'application_messages',
+      filter: { replyEffect: 'pending' as const },
+    },
+    creation_notifications: {
+      collection: 'applications',
+      filter: {
+        ...inboxApplication(),
+        creationProtocolVersion: 1,
+        'initialNotification.state': 'pending',
+      },
+    },
+    reply_notifications: {
+      collection: 'application_messages',
+      filter: { 'notification.state': 'pending' },
+    },
+    expired_messages: {
+      collection: 'application_messages',
+      filter: {
+        status: ApplicationMessageStatus.Sending,
+        $or: [
+          { claimedAt: { $lte: new Date(now.getTime() - DELIVERY_LEASE_MS) } },
+          { claimedAt: null },
+        ],
+      },
+    },
+  };
+  const queue = queues[name];
+  return {
+    collection: queue.collection,
+    filter: { ...queue.filter, ...(after ? { _id: { $gt: after } } : {}) },
+    sort: { _id: 1 } as const,
+    limit: 100,
+  };
+}
 
 type MongoDuplicateError = { code?: number };
 type ApplicationMessageViewSource = {
@@ -116,7 +189,44 @@ function getInitialApplicationMessage(
 }
 
 @Injectable()
-export class ApplicationMessagesService implements OnModuleInit {
+export class ApplicationMessagesService
+  implements
+    OnApplicationBootstrap,
+    BeforeApplicationShutdown,
+    OnApplicationShutdown
+{
+  private shutdownStarted = false;
+  private timer?: NodeJS.Timeout;
+  private recovery?: Promise<void>;
+  private stopping = false;
+  private clock = () => new Date();
+  private readonly scanPositions = new Map<string, Types.ObjectId>();
+
+  setClock(clock: () => Date) {
+    this.clock = clock;
+  }
+
+  private async scan(name: MessageRecoveryQueue) {
+    const after = this.scanPositions.get(name);
+    const page = messageRecoveryPage(name, after);
+    const rows = this.applicationModel.db.db.collection(page.collection);
+    let batch = await rows
+      .find(page.filter)
+      .sort(page.sort)
+      .limit(page.limit)
+      .toArray();
+    if (!batch.length && after) {
+      const first = messageRecoveryPage(name);
+      batch = await rows
+        .find(first.filter)
+        .sort(first.sort)
+        .limit(first.limit)
+        .toArray();
+    }
+    if (batch.length) this.scanPositions.set(name, batch[batch.length - 1]._id);
+    else this.scanPositions.delete(name);
+    return batch;
+  }
   private readonly logger = new Logger(ApplicationMessagesService.name);
   private readonly publicWebOrigin: string;
 
@@ -129,7 +239,7 @@ export class ApplicationMessagesService implements OnModuleInit {
     private readonly usersService: UsersService,
     private readonly notificationRoutesService: ApplicationNotificationRoutesService,
     private readonly notificationsService: NotificationsService,
-    configService: ConfigService,
+    private readonly configService: ConfigService,
     private readonly messagingPolicy: ApplicationMessagingPolicyService,
   ) {
     this.publicWebOrigin = parsePublicWebUrl(
@@ -137,7 +247,34 @@ export class ApplicationMessagesService implements OnModuleInit {
     );
   }
 
-  async onModuleInit(): Promise<void> {
+  async onApplicationBootstrap(): Promise<void> {
+    if (this.shutdownStarted) return;
+    this.stopping = false;
+    const connected = !!this.messageModel.db?.db;
+    this.recovery = connected
+      ? isolateDeliveryRecovery('application_delivery_startup', () =>
+          this.sweep(),
+        )
+      : isolateDeliveryRecovery('disabled_messaging_startup', () =>
+          this.cancelDisabledMessages(),
+        );
+    await this.recovery;
+    this.recovery = undefined;
+    if (this.stopping || !connected) return;
+    this.timer = setInterval(() => {
+      if (this.recovery) return;
+      this.recovery = this.sweep()
+        .catch((error) =>
+          this.logger.error(`application_delivery_recovery:${error.name}`),
+        )
+        .finally(() => {
+          this.recovery = undefined;
+        });
+    }, 1000);
+    this.timer.unref();
+  }
+
+  private async cancelDisabledMessages() {
     if (this.messagingPolicy.enabled) return;
     await Promise.all([
       this.messageModel
@@ -165,8 +302,10 @@ export class ApplicationMessagesService implements OnModuleInit {
     ]);
   }
 
-  async getThread(applicationId: string) {
-    const application = await this.getApplication(applicationId);
+  async getThread(applicationId: string, trash = false, actor?: UserContext) {
+    if (trash && !actor?.roles.includes(Role.Admin))
+      throw new ForbiddenException();
+    const application = await this.getApplication(applicationId, trash);
     const contact = application.applicant?.preferredContact;
     const available = contact?.type === PreferredContactType.TelegramIdentity;
     const identity = available
@@ -185,7 +324,7 @@ export class ApplicationMessagesService implements OnModuleInit {
       .exec();
 
     return {
-      enabled: this.messagingPolicy.enabled,
+      enabled: !trash && this.messagingPolicy.enabled,
       available,
       ...(applicantDisplayName ? { applicantDisplayName } : {}),
       messages: messages.map((message) => this.toAdminMessage(message)),
@@ -232,101 +371,106 @@ export class ApplicationMessagesService implements OnModuleInit {
     const sender = await this.usersService.getById(userContext.userId);
     if (!sender) throw new UnauthorizedException('Current user is unavailable');
 
-    try {
-      const created = await this.messageModel.create({
-        applicationId: application._id,
-        telegramIdentityId: identity._id,
-        direction: ApplicationMessageDirection.Outbound,
-        text,
-        status: ApplicationMessageStatus.Pending,
-        senderUserId: sender._id,
-        senderDisplayName: normalizeDisplayName(sender.name),
-        clientMessageId: dto.clientMessageId,
-      });
-      return this.toAdminMessage(created);
-    } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      const raced = await this.messageModel
-        .findOne({ clientMessageId: dto.clientMessageId })
-        .exec();
-      if (!raced) throw error;
-      this.assertIdempotentMatch(
-        raced,
-        applicationId,
-        userContext.userId,
-        text,
-      );
-      return this.toAdminMessage(raced);
-    }
+    const result = await runDeliveryOperation(
+      this.applicationModel.db.db,
+      new Types.ObjectId(applicationId),
+      'message_queue',
+      { clientMessageId: dto.clientMessageId },
+      async () => {
+        try {
+          const created = await this.messageModel.create({
+            applicationId: application._id,
+            telegramIdentityId: identity._id,
+            direction: ApplicationMessageDirection.Outbound,
+            text,
+            status: ApplicationMessageStatus.Pending,
+            senderUserId: sender._id,
+            senderDisplayName: normalizeDisplayName(sender.name),
+            clientMessageId: dto.clientMessageId,
+          });
+          return this.toAdminMessage(created);
+        } catch (error) {
+          if (!isDuplicateKeyError(error)) throw error;
+          const raced = await this.messageModel
+            .findOne({ clientMessageId: dto.clientMessageId })
+            .exec();
+          if (!raced) throw error;
+          this.assertIdempotentMatch(
+            raced,
+            applicationId,
+            userContext.userId,
+            text,
+          );
+          return this.toAdminMessage(raced);
+        }
+      },
+      {
+        expected: {
+          visibilityRevision: application.visibilityRevision ?? {
+            $in: [null, 0],
+          },
+        },
+      },
+    );
+    if (!result) applicationError(409, 'application_busy');
+    return result.value;
   }
 
   async claimNext(_dto: ClaimApplicationMessageDto) {
     void _dto;
     if (!this.messagingPolicy.enabled) return { enabled: false, message: null };
 
-    const now = new Date();
-    await this.messageModel
-      .updateMany(
-        {
-          status: ApplicationMessageStatus.Sending,
-          claimedAt: { $lt: new Date(now.getTime() - DELIVERY_LEASE_MS) },
-        },
-        {
-          $set: {
-            status: ApplicationMessageStatus.Unknown,
-            deliveryErrorCode: 'delivery_lease_expired',
+    await this.sweepExpired();
+    const candidates = this.messageModel
+      .find({ status: ApplicationMessageStatus.Pending })
+      .sort({ createdAt: 1, _id: 1 })
+      .cursor({ batchSize: 100 });
+    try {
+      for await (const message of candidates) {
+        const identity =
+          await this.telegramContactService.getIdentityForMessaging(
+            String(message.telegramIdentityId),
+          );
+        const result = await runDeliveryOperation(
+          this.applicationModel.db.db,
+          message.applicationId,
+          'message_claim',
+          { messageId: String(message._id) },
+          async () => {
+            const claimed = await this.messageModel
+              .findOneAndUpdate(
+                { _id: message._id, status: ApplicationMessageStatus.Pending },
+                {
+                  $set: identity
+                    ? {
+                        status: ApplicationMessageStatus.Sending,
+                        claimedAt: this.clock(),
+                      }
+                    : {
+                        status: ApplicationMessageStatus.Failed,
+                        deliveryErrorCode: 'telegram_identity_missing',
+                      },
+                },
+                { new: true },
+              )
+              .exec();
+            if (!identity || !claimed) return null;
+            return {
+              id: String(message._id),
+              applicationId: String(message.applicationId),
+              privateChatId: identity.privateChatId,
+              text: `DOM — ${normalizeDisplayName(
+                message.senderDisplayName,
+              )}\n\n${message.text}`,
+            };
           },
-        },
-      )
-      .exec();
-
-    for (let attempt = 0; attempt < MAX_CLAIM_SKIPS; attempt += 1) {
-      const message = await this.messageModel
-        .findOneAndUpdate(
-          { status: ApplicationMessageStatus.Pending },
-          {
-            $set: {
-              status: ApplicationMessageStatus.Sending,
-              claimedAt: now,
-            },
-          },
-          { new: true, sort: { createdAt: 1 } },
-        )
-        .exec();
-      if (!message) return { enabled: true, message: null };
-
-      const identity =
-        await this.telegramContactService.getIdentityForMessaging(
-          message.telegramIdentityId.toString(),
         );
-      if (!identity) {
-        await this.messageModel
-          .updateOne(
-            { _id: message._id, status: ApplicationMessageStatus.Sending },
-            {
-              $set: {
-                status: ApplicationMessageStatus.Failed,
-                deliveryErrorCode: 'telegram_identity_missing',
-              },
-            },
-          )
-          .exec();
-        continue;
+        if (result?.value) return { enabled: true, message: result.value };
       }
-
-      const sender = normalizeDisplayName(message.senderDisplayName);
-      return {
-        enabled: true,
-        message: {
-          id: message._id.toString(),
-          applicationId: message.applicationId.toString(),
-          privateChatId: identity.privateChatId,
-          text: `DOM — ${sender}\n\n${message.text}`,
-        },
-      };
+      return { enabled: true, message: null };
+    } finally {
+      await candidates.close();
     }
-
-    return { enabled: true, message: null };
   }
 
   async reportDelivery(dto: ReportApplicationMessageDto) {
@@ -438,6 +582,20 @@ export class ApplicationMessagesService implements OnModuleInit {
       .aggregate([
         { $match: match },
         {
+          $lookup: {
+            from: 'applications',
+            localField: 'applicationId',
+            foreignField: '_id',
+            as: 'source',
+          },
+        },
+        {
+          $match: {
+            'source.0': { $exists: true },
+            'source.intakePending': { $exists: false },
+          },
+        },
+        {
           $group: {
             _id: '$applicationId',
             lastMessageAt: { $max: '$createdAt' },
@@ -472,7 +630,10 @@ export class ApplicationMessagesService implements OnModuleInit {
     const visible = grouped.slice(0, APPLICATION_THREAD_PAGE_SIZE);
     const applications = visible.length
       ? ((await this.applicationModel
-          .find({ _id: { $in: visible.map((thread) => thread._id) } })
+          .find({
+            ...publishedApplication(),
+            _id: { $in: visible.map((thread) => thread._id) },
+          })
           .lean()
           .exec()) as Array<ApplicationThreadSource>)
       : [];
@@ -563,6 +724,14 @@ export class ApplicationMessagesService implements OnModuleInit {
       ? await outboundQuery.sort({ createdAt: -1 }).exec()
       : await outboundQuery.exec();
     if (!outbound) return { accepted: false };
+    const parent = await this.applicationModel
+      .findOne({
+        _id: outbound.applicationId,
+        ...publishedApplication(),
+      })
+      .lean()
+      .exec();
+    if (!parent) return { accepted: false };
 
     const text = dto.text?.trim() || '';
     if (!text) {
@@ -574,121 +743,350 @@ export class ApplicationMessagesService implements OnModuleInit {
       };
     }
 
-    const existing = await this.messageModel
-      .findOne({
-        telegramIdentityId: identity._id,
-        telegramMessageId: dto.telegramMessageId,
-        direction: ApplicationMessageDirection.Inbound,
-      })
-      .exec();
-    if (existing) {
+    const key = {
+      telegramIdentityId: identity._id,
+      telegramMessageId: dto.telegramMessageId,
+      direction: ApplicationMessageDirection.Inbound,
+    };
+    const address = dto.applicationId
+      ? { kind: 'selected' as const, value: validApplicationId }
+      : {
+          kind: 'native' as const,
+          value: String(dto.replyToTelegramMessageId),
+        };
+    const acknowledge = (row: ApplicationMessageDocument) => {
+      const savedAddress =
+        row.replyAddress ??
+        (row.replyToTelegramMessageId
+          ? { kind: 'native', value: String(row.replyToTelegramMessageId) }
+          : { kind: 'selected', value: String(row.applicationId) });
+      if (
+        String(row.applicationId) !== String(outbound.applicationId) ||
+        String(row.telegramIdentityId) !== String(identity._id) ||
+        row.text !== text ||
+        savedAddress.kind !== address.kind ||
+        savedAddress.value !== address.value
+      ) {
+        throw new ConflictException('application_reply_conflict');
+      }
       return {
         accepted: true,
         stored: true,
-        applicationId: outbound.applicationId.toString(),
+        applicationId: String(row.applicationId),
       };
-    }
-
+    };
+    const find = () =>
+      this.messageModel.findOne(key).select('+replyAddress').exec();
+    const existing = await find();
+    if (existing) return acknowledge(existing);
     try {
-      await this.messageModel.create({
+      const created = await this.messageModel.create({
+        ...key,
         applicationId: outbound.applicationId,
-        telegramIdentityId: identity._id,
-        direction: ApplicationMessageDirection.Inbound,
         text,
         status: ApplicationMessageStatus.Received,
-        telegramMessageId: dto.telegramMessageId,
+        replyEffect: 'pending',
+        replyAddress: address,
+        replySourceId: outbound._id,
         ...(dto.replyToTelegramMessageId
           ? { replyToTelegramMessageId: dto.replyToTelegramMessageId }
           : {}),
-        receivedAt: new Date(),
+        receivedAt: this.clock(),
       });
+      return acknowledge(created);
     } catch (error) {
-      if (!isDuplicateKeyError(error)) throw error;
-      return {
-        accepted: true,
-        stored: true,
-        applicationId: outbound.applicationId.toString(),
-      };
+      const confirmed = await find();
+      if (confirmed) return acknowledge(confirmed);
+      throw error;
     }
-
-    await this.createReplyNotification(outbound.applicationId.toString());
-    return {
-      accepted: true,
-      stored: true,
-      applicationId: outbound.applicationId.toString(),
-    };
   }
 
-  private async createReplyNotification(applicationId: string): Promise<void> {
-    try {
-      const application = await this.getApplication(applicationId);
-      const audience = await this.notificationRoutesService.resolveAudience(
-        application.formType,
-      );
-      if (audience.mode === 'unavailable') {
-        this.logger.error(
-          JSON.stringify({
-            event: 'application.reply_notification.unavailable',
-            applicationId,
-            formType: application.formType,
-            reason: audience.reason,
-          }),
-        );
-        return;
-      }
-      if (audience.mode === 'admin_fallback') {
-        this.logger.warn(
-          JSON.stringify({
-            event: 'application.reply_notification.fallback',
-            applicationId,
-            formType: application.formType,
-            reason: audience.reason,
-          }),
-        );
-      }
-      if (audience.mode === 'configured') {
-        this.logger.log(
-          JSON.stringify({
-            event: 'application.reply_notification.configured',
-            applicationId,
-            formType: application.formType,
-            routeRevision: audience.routeRevision,
-          }),
-        );
-      }
-      const applicationUrl = buildApplicationAdminUrl(
-        this.publicWebOrigin,
-        applicationId,
-      );
-      const { message, messageEntities } = formatApplicationReplyNotification({
-        applicantName: application.applicant.name,
-        applicationUrl,
-      });
-      await this.notificationsService.create({
-        type: NotificationTypes.MESSAGE,
-        message,
-        messageEntities,
-        roles: audience.roles,
-        recipients: audience.recipientIds,
-      });
-    } catch (error) {
-      this.logger.error(
-        `Application reply notification failed applicationId=${applicationId} reason=${
-          error instanceof Error ? error.name : typeof error
-        }`,
+  beforeApplicationShutdown() {
+    this.shutdownStarted = true;
+    return this.onApplicationShutdown();
+  }
+  async onApplicationShutdown() {
+    this.stopping = true;
+    clearInterval(this.timer);
+    await this.recovery;
+  }
+
+  async sweepExpired() {
+    const now = this.clock();
+    const page = messageRecoveryPage(
+      'expired_messages',
+      this.scanPositions.get('expired_messages'),
+      now,
+    );
+    const rows = await this.messageModel
+      .find(page.filter)
+      .sort(page.sort)
+      .limit(page.limit)
+      .lean()
+      .exec();
+    // Продвигаемся и после отказа строки; следующий проход вернётся к началу.
+    if (rows.length)
+      this.scanPositions.set('expired_messages', rows[rows.length - 1]._id);
+    else this.scanPositions.delete('expired_messages');
+    for (const row of rows) {
+      await isolateDeliveryRecovery('message_expiry_row', () =>
+        this.messageModel
+          .updateOne(
+            {
+              _id: row._id,
+              status: ApplicationMessageStatus.Sending,
+              claimedAt: row.claimedAt ?? null,
+            },
+            {
+              $set: {
+                status: ApplicationMessageStatus.Unknown,
+                deliveryErrorCode: row.claimedAt
+                  ? 'delivery_lease_expired'
+                  : 'delivery_claim_time_missing',
+              },
+            },
+          )
+          .exec(),
       );
     }
+  }
+
+  async sweep() {
+    const db = this.applicationModel.db.db;
+    await this.cancelDisabledMessages();
+    await this.sweepExpired();
+    await this.notificationsService.recoverApplicationDispatches();
+    await recoverDeliveryOperations(
+      db,
+      ['message_queue', 'message_claim', 'notification', 'reconciliation'],
+      async (row, op) => {
+        if (op.uncertain) {
+          const confirmed =
+            op.kind === 'notification'
+              ? await db.collection('notifications').findOne({
+                  'applicationEvent.kind': op.command.kind,
+                  'applicationEvent.eventId': op.command.eventId,
+                  'applicationEvent.applicationId': row._id,
+                })
+              : op.kind === 'message_queue'
+              ? await db.collection('application_messages').findOne({
+                  clientMessageId: op.command.clientMessageId,
+                  applicationId: row._id,
+                })
+              : op.kind === 'message_claim'
+              ? await db.collection('application_messages').findOne({
+                  _id: new Types.ObjectId(op.command.messageId),
+                  status: { $ne: 'pending' },
+                })
+              : await db
+                  .collection<any>(
+                    op.command.kind === 'message'
+                      ? 'application_messages'
+                      : assignmentCollection,
+                  )
+                  .findOne({
+                    _id:
+                      op.command.kind === 'message'
+                        ? new Types.ObjectId(op.command.deliveryId)
+                        : op.command.deliveryId,
+                    'reconciliation.operationId': op.command.operationId,
+                  });
+          if (!confirmed) return false;
+        }
+        if (op.kind === 'notification')
+          await finishApplicationNotification(
+            db,
+            row._id,
+            this.notificationsService,
+            this.notificationRoutesService,
+            this.publicWebOrigin,
+            op.command.kind === 'reply'
+              ? new Types.ObjectId(op.command.eventId)
+              : undefined,
+          );
+      },
+    );
+    const parents = await this.scan('reply_parents');
+    for (const parent of parents)
+      await isolateDeliveryRecovery('reply_parent_row', () =>
+        applyPendingApplicationReply(db, parent._id),
+      );
+    const pending = await this.scan('pending_replies');
+    pending.sort(
+      (a, b) =>
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() ||
+        String(a._id).localeCompare(String(b._id)),
+    );
+    for (const row of pending)
+      await isolateDeliveryRecovery('pending_reply_row', () =>
+        applyPendingApplicationReply(db, row.applicationId),
+      );
+    const creations = await this.scan('creation_notifications');
+    for (const row of creations)
+      await isolateDeliveryRecovery('creation_notification_row', () =>
+        initializeApplicationNotification(
+          db,
+          row._id,
+          this.notificationsService,
+          this.notificationRoutesService,
+          row.initialNotification.targetTitle,
+          this.publicWebOrigin,
+        ),
+      );
+    const notifications = await this.scan('reply_notifications');
+    for (const row of notifications)
+      await isolateDeliveryRecovery('reply_notification_row', () =>
+        runDeliveryOperation(
+          db,
+          row.applicationId,
+          'notification',
+          { kind: 'reply', eventId: String(row._id) },
+          async () => {
+            await finishApplicationNotification(
+              db,
+              row.applicationId,
+              this.notificationsService,
+              this.notificationRoutesService,
+              this.publicWebOrigin,
+              row._id,
+            );
+          },
+          { hidden: true },
+        ),
+      );
+  }
+
+  async reconcileDelivery(
+    applicationId: string,
+    dto: ReconcileApplicationDeliveryDto,
+    actor: UserContext,
+  ) {
+    if (!actor.roles.includes(Role.Admin)) throw new ForbiddenException();
+    const validId = validateObjectId(applicationId);
+    if (!validId) applicationError(404, 'application_not_found');
+    const db = this.applicationModel.db.db;
+    const id = new Types.ObjectId(validId);
+    const parent = await db
+      .collection('applications')
+      .findOne({ _id: id, ...publishedApplication() });
+    if (!parent) applicationError(404, 'application_not_found');
+    const messageId =
+      dto.kind === 'message' ? validateObjectId(dto.deliveryId) : null;
+    if (dto.kind === 'message' && !messageId)
+      applicationError(400, 'application_command_invalid');
+    const collection = db.collection<any>(
+      dto.kind === 'message' ? 'application_messages' : assignmentCollection,
+    );
+    const target = {
+      _id:
+        dto.kind === 'message' ? new Types.ObjectId(messageId) : dto.deliveryId,
+      applicationId: dto.kind === 'message' ? id : String(id),
+    };
+    const fingerprint = JSON.stringify([
+      dto.operationId,
+      dto.kind,
+      dto.deliveryId,
+      dto.expectedDeliveryVersion,
+      dto.basis,
+    ]);
+    const receipt = () => ({
+      operationId: dto.operationId,
+      applicationId: validId,
+      action: 'delivery_reconciliation',
+      state: 'completed',
+    });
+    const findReceipt = async () => {
+      const [message, assignment] = await Promise.all([
+        db.collection('application_messages').findOne({
+          applicationId: id,
+          'reconciliation.operationId': dto.operationId,
+        }),
+        db.collection(assignmentCollection).findOne({
+          applicationId: String(id),
+          'reconciliation.operationId': dto.operationId,
+        }),
+      ]);
+      const prior = (message ?? assignment)?.reconciliation;
+      if (
+        prior &&
+        (prior.actorId !== actor.userId || prior.fingerprint !== fingerprint)
+      )
+        applicationError(409, 'application_operation_conflict');
+      return !!prior;
+    };
+    if (await findReceipt()) return receipt();
+    if (this.configService.get<string>('APPLICATION_TRASH_ENABLED') !== 'true')
+      applicationError(403, 'application_feature_disabled');
+    const result = await runDeliveryOperation(
+      db,
+      id,
+      'reconciliation',
+      { ...dto, actorId: actor.userId, fingerprint },
+      async () => {
+        if (await findReceipt()) return receipt();
+        const row = await collection.findOne(target);
+        if (!row) applicationError(404, 'application_not_found');
+        if (row.reconciliation?.operationId === dto.operationId) {
+          if (
+            row.reconciliation.actorId !== actor.userId ||
+            row.reconciliation.fingerprint !== fingerprint
+          )
+            applicationError(409, 'application_operation_conflict');
+        } else {
+          if (deliveryVersion(dto.kind, row) !== dto.expectedDeliveryVersion)
+            applicationError(409, 'application_version_conflict');
+          if (
+            row.reconciliation ||
+            (dto.kind === 'message'
+              ? row.status !== 'unknown'
+              : row.result?.outcome !== 'unknown')
+          )
+            applicationError(409, 'application_delivery_unresolved');
+          const changed = await collection.updateOne(
+            {
+              ...target,
+              reconciliation: null,
+              ...(dto.kind === 'message'
+                ? { status: 'unknown' }
+                : { 'result.outcome': 'unknown' }),
+            },
+            {
+              $set: {
+                reconciliation: {
+                  operationId: dto.operationId,
+                  actorId: actor.userId,
+                  fingerprint,
+                  basis: dto.basis,
+                  at: this.clock(),
+                },
+              },
+            },
+          );
+          if (!changed.matchedCount)
+            applicationError(409, 'application_version_conflict');
+        }
+        return receipt();
+      },
+      { hidden: true },
+    );
+    if (!result) applicationError(409, 'application_busy');
+    return result.value;
   }
 
   private async getApplication(
     applicationId: string,
+    trash = false,
   ): Promise<ApplicationDocument> {
     const validApplicationId = validateObjectId(applicationId);
     if (!validApplicationId) {
       throw new NotFoundException('Invalid application ID format');
     }
     const application = await this.applicationModel
-      .findById(validApplicationId)
+      .findOne({
+        _id: validApplicationId,
+        ...publishedApplication(),
+        trash: trash ? { $ne: null } : null,
+      })
       .lean()
       .exec();
     if (!application) throw new NotFoundException('Application not found');

@@ -27,6 +27,12 @@ export type DomainEventDocument = DomainEvent &
 
 @Schema({ timestamps: true, collection: 'events' })
 export class DomainEvent {
+  @Prop({ type: mongoose.Schema.Types.Mixed, select: false })
+  registrationOperation?: import('@/events/registration-operation').RegistrationOperation;
+
+  @Prop({ type: Number, select: false })
+  registrationRevision?: number;
+
   @Prop({ required: true, type: mongoose.Schema.Types.ObjectId, ref: 'Domain' })
   domainId: mongoose.Types.ObjectId;
 
@@ -190,6 +196,14 @@ export class DomainEvent {
 }
 
 export const domainEventSchema = SchemaFactory.createForClass(DomainEvent);
+domainEventSchema.index(
+  { 'registrationOperation.applicationId': 1 },
+  { sparse: true },
+);
+domainEventSchema.index(
+  { 'registrationOperation.startedAt': 1 },
+  { partialFilterExpression: { registrationOperation: { $exists: true } } },
+);
 
 const eventBlocksPath = domainEventSchema.path(
   'blocks',
@@ -220,7 +234,10 @@ domainEventSchema.index(
 );
 domainEventSchema.index(
   { domainId: 1, startAt: 1 },
-  { partialFilterExpression: { status: EventStatus.RegistrationOpen } },
+  {
+    name: 'domain_start_registration_open',
+    partialFilterExpression: { status: EventStatus.RegistrationOpen },
+  },
 );
 domainEventSchema.index({ 'blocks.media.mediaId': 1 }, { sparse: true });
 domainEventSchema.index(

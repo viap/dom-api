@@ -1,4 +1,12 @@
 import {
+  countApplicationRegistrations,
+  activeApplicationRegistrationsForEvents,
+} from '@/applications/application-registration';
+import {
+  eventRegistrationBusy,
+  withoutRegistrationInternals,
+} from '@/events/registration-operation';
+import {
   BadRequestException,
   ConflictException,
   Injectable,
@@ -32,7 +40,6 @@ import {
   Application,
   ApplicationDocument,
 } from '@/applications/schemas/application.schema';
-import { ApplicationFormType } from '@/applications/enums/application-form-type.enum';
 import { DomainsService } from '@/domains/domains.service';
 import { LocationsService } from '@/locations/locations.service';
 import { LocationDocument } from '@/locations/schemas/location.schema';
@@ -645,7 +652,7 @@ export class EventsService {
     try {
       event = await this.eventModel
         .findOneAndUpdate(
-          { _id: validId, ...revisionPredicate },
+          { _id: validId, ...revisionPredicate, registrationOperation: null },
           {
             $set: updateData,
             ...(Object.keys(unsetData).length ? { $unset: unsetData } : {}),
@@ -667,6 +674,13 @@ export class EventsService {
     }
 
     if (!event) {
+      if (
+        await this.eventModel.exists({
+          _id: validId,
+          registrationOperation: { $ne: null },
+        })
+      )
+        eventRegistrationBusy();
       throw new ConflictException(
         'Event changed while it was being edited; reload and try again',
       );
@@ -681,8 +695,17 @@ export class EventsService {
       throw new NotFoundException('Invalid event ID format');
     }
 
-    const result = await this.eventModel.findByIdAndDelete(validId).exec();
+    const result = await this.eventModel
+      .findOneAndDelete({ _id: validId, registrationOperation: null })
+      .exec();
     if (!result) {
+      if (
+        await this.eventModel.exists({
+          _id: validId,
+          registrationOperation: { $ne: null },
+        })
+      )
+        eventRegistrationBusy();
       throw new NotFoundException('Event not found');
     }
 
@@ -1222,7 +1245,10 @@ export class EventsService {
     signal?: AbortSignal,
     snapshotNow = new Date(),
   ): Promise<PublicEventDto> {
-    const eventObj = event as unknown as Record<string, unknown>;
+    const eventObj = withoutRegistrationInternals(event) as unknown as Record<
+      string,
+      unknown
+    >;
     const blocks = Array.isArray(eventObj.blocks)
       ? (eventObj.blocks as Array<Record<string, unknown>>)
       : [];
@@ -1241,11 +1267,10 @@ export class EventsService {
     let count = registeredCount;
     if (count === undefined) {
       const eventId = (eventObj._id as { toString(): string }).toString();
-      count = await this.applicationModel.countDocuments({
-        formType: ApplicationFormType.EventRegistration,
-        'source.entityType': 'event',
-        'source.entityId': eventId,
-      });
+      count = await countApplicationRegistrations(
+        this.applicationModel,
+        eventId,
+      );
     }
 
     const mediaId = this.toIdString(eventObj.mediaId);
@@ -1311,7 +1336,10 @@ export class EventsService {
     previewLimit = EVENT_SCHEDULE_ADMIN_PREVIEW_LIMIT,
     includeCancelled = true,
   ): DomainEventDocument {
-    const value = event as unknown as Record<string, unknown>;
+    const value = withoutRegistrationInternals(event) as unknown as Record<
+      string,
+      unknown
+    >;
     const schedule = projectEventScheduleForRead(
       value.schedule as DomainEventDocument['schedule'],
       value.status as EventStatus,
@@ -1333,7 +1361,10 @@ export class EventsService {
     registeredCount: number,
     now: Date,
   ): DomainEventDocument {
-    const value = event as unknown as Record<string, unknown>;
+    const value = withoutRegistrationInternals(event) as unknown as Record<
+      string,
+      unknown
+    >;
     const lifecycle = normalizeEffectiveLifecycle(value.status);
     const capacity = readCapacityDiagnostic(event);
     return {
@@ -1360,6 +1391,7 @@ export class EventsService {
     id?: string,
   ): Promise<void> {
     const query: QueryFilter<DomainEventDocument> = {
+      registrationOperation: null,
       status: { $in: ACTIVE_EVENT_STATUSES },
       'schedule.mode': { $ne: 'recurring' },
       endAt: { $lte: now.toISOString() },
@@ -1516,13 +1548,7 @@ export class EventsService {
       count: number;
     }>([
       {
-        $match: {
-          formType: ApplicationFormType.EventRegistration,
-          'source.entityType': 'event',
-          'source.entityId': {
-            $in: eventIds.map((id) => new Types.ObjectId(id)),
-          },
-        },
+        $match: activeApplicationRegistrationsForEvents(eventIds),
       },
       {
         $group: { _id: { $toString: '$source.entityId' }, count: { $sum: 1 } },

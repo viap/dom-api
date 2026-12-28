@@ -111,6 +111,12 @@ schemaTherapyRequest.index(
     partialFilterExpression: { sourceApplicationId: { $type: 'objectId' } },
   },
 );
+// Purge must also discover historical string links, including duplicates.
+// Keep the ObjectId-only uniqueness contract on its original key pattern.
+schemaTherapyRequest.index(
+  { sourceApplicationId: 1, _id: 1 },
+  { partialFilterExpression: { sourceApplicationId: { $exists: true } } },
+);
 
 if (!isLegacyCourseSchema()) {
   schemaTherapyRequest.index(

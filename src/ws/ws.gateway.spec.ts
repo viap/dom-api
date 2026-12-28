@@ -1,7 +1,7 @@
 import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
 import { assignmentCapability } from '@/applications/schemas/joi.application-assignment-delivery.schema';
 import { Test, TestingModule } from '@nestjs/testing';
-import { NotificationsService } from '../notifications/notifications.service';
+import { NotificationsService } from '@/notifications/notifications.service';
 import { WsGateway } from './ws.gateway';
 
 describe('WsGateway', () => {
@@ -129,6 +129,177 @@ describe('WsGateway', () => {
     );
   });
 
+  describe('shutdown admission and drain', () => {
+    const capability = assignmentCapability;
+    const session = { userId: '1'.repeat(24), telegramId: '1234' };
+    const cases = ['due', 'claim', 'report', 'batch', 'receipt'] as const;
+
+    it.each(cases)(
+      'drains %s through success, refusal and error',
+      async (kind) => {
+        const client = createClient('shutdown', botHeader) as never;
+        connectionHandler(client);
+        await gateway.assignmentsDue(client, {
+          capability,
+          sessions: [session],
+        });
+        const calls = {
+          due: () =>
+            gateway.assignmentsDue(client, { capability, sessions: [session] }),
+          claim: () =>
+            gateway.assignmentClaim(client, {
+              capability,
+              applicationId: '2'.repeat(24),
+              key: '3'.repeat(64),
+              session,
+            }),
+          report: () =>
+            gateway.assignmentResult(client, {
+              capability,
+              claimId: 'cad69854-2fb1-45ee-a63f-545f11244f89',
+              result: { outcome: 'sent', messageId: 12 },
+            }),
+          batch: () =>
+            gateway.getAllActiveEventsBatch(client, {
+              userIds: [session.userId],
+            }),
+          receipt: () =>
+            gateway.addReceived(
+              { notificationId: '2'.repeat(24), userId: session.userId },
+              client,
+            ),
+        };
+        const dependency = {
+          due: delivery.due,
+          claim: delivery.claim,
+          report: delivery.report,
+          batch: mockNotificationsService.getAllActiveForBot,
+          receipt: mockNotificationsService.addReceived,
+        }[kind];
+        const releases: Array<() => void> = [];
+        const failure = new Error('handler failed');
+        dependency.mockImplementation(
+          () =>
+            new Promise((resolve, reject) => {
+              const index = releases.length;
+              releases.push(() =>
+                index === 2
+                  ? reject(failure)
+                  : resolve(index === 1 ? false : []),
+              );
+            }),
+        );
+        const outcomes = [calls[kind](), calls[kind](), calls[kind]()].map(
+          (work) =>
+            work.then(
+              (value) => ({ value }),
+              (error) => ({ error }),
+            ),
+        );
+        let stopped = false;
+        const closing = gateway.beforeApplicationShutdown().then(() => {
+          stopped = true;
+        });
+        try {
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(stopped).toBe(false);
+          const count = dependency.mock.calls.length;
+          for (const name of cases) {
+            await expect(calls[name]()).resolves.toEqual(
+              name === 'batch' ? [] : false,
+            );
+          }
+          expect(dependency).toHaveBeenCalledTimes(count);
+          const late = createClient('late', botHeader);
+          connectionHandler(late);
+          expect(late.conn.close).toHaveBeenCalledTimes(1);
+          expect(late.disconnect).not.toHaveBeenCalled();
+          expect(late.emit).not.toHaveBeenCalled();
+          releases[0]();
+          releases[1]();
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(stopped).toBe(false);
+          releases[2]();
+          const results = await Promise.all(outcomes);
+          expect(results[2]).toEqual({ error: failure });
+          await closing;
+          expect(stopped).toBe(true);
+          await gateway.beforeApplicationShutdown();
+        } finally {
+          releases.forEach((release) => release());
+          await Promise.all(outcomes);
+          await closing;
+        }
+      },
+    );
+
+    it('waits during real app.close before application shutdown hooks', async () => {
+      let release: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let completed = false;
+      const closeDatabase = jest.fn(() => {
+        expect(completed).toBe(true);
+      });
+      const module = await Test.createTestingModule({
+        providers: [
+          { provide: 'gateway-under-test', useValue: gateway },
+          {
+            provide: 'database-lifecycle',
+            useValue: { onApplicationShutdown: closeDatabase },
+          },
+        ],
+      }).compile();
+      const app = module.createNestApplication();
+      await app.init();
+      const client = createClient('app-close', botHeader) as never;
+      connectionHandler(client);
+      mockNotificationsService.addReceived.mockImplementation(async () => {
+        await gate;
+        completed = true;
+        return false;
+      });
+      const work = gateway.addReceived(
+        { notificationId: 'n', userId: 'u' },
+        client,
+      );
+      const closing = app.close();
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(closeDatabase).not.toHaveBeenCalled();
+        await expect(
+          gateway.addReceived({ notificationId: 'n', userId: 'u' }, client),
+        ).resolves.toBe(false);
+        expect(mockNotificationsService.addReceived).toHaveBeenCalledTimes(1);
+        gateway.handleDisconnect(client);
+        release();
+        await expect(work).resolves.toBe(false);
+        await closing;
+        expect(closeDatabase).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        await Promise.allSettled([work, closing]);
+      }
+    });
+
+    it('does not share authenticated sockets or shutdown state across instances', async () => {
+      const client = createClient('isolated', botHeader) as never;
+      connectionHandler(client);
+      const other = new WsGateway(
+        mockNotificationsService as never,
+        delivery as never,
+      );
+      await expect(
+        other.addReceived({ notificationId: 'n', userId: 'u' }, client),
+      ).resolves.toBe(false);
+      await other.beforeApplicationShutdown();
+      await expect(
+        gateway.addReceived({ notificationId: 'n', userId: 'u' }, client),
+      ).resolves.toBe(true);
+    });
+  });
+
   describe('personal assignment delivery', () => {
     const capability = assignmentCapability;
     const session = { userId: '1'.repeat(24), telegramId: '1234' };
@@ -151,7 +322,9 @@ describe('WsGateway', () => {
 
       await expect(gateway.assignmentsDue(client, due)).resolves.toBe(false);
       await expect(gateway.assignmentClaim(client, claim)).resolves.toBe(false);
-      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(
+        false,
+      );
       expect(delivery.due).not.toHaveBeenCalled();
       expect(delivery.claim).not.toHaveBeenCalled();
       expect(delivery.report).not.toHaveBeenCalled();
@@ -162,7 +335,9 @@ describe('WsGateway', () => {
       connectionHandler(client);
 
       await expect(gateway.assignmentClaim(client, claim)).resolves.toBe(false);
-      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(
+        false,
+      );
       await expect(
         gateway.assignmentsDue(client, { ...due, capability: 'older-bot' }),
       ).resolves.toBe(false);
@@ -192,16 +367,23 @@ describe('WsGateway', () => {
       await expect(gateway.assignmentClaim(client, claim)).resolves.toEqual({
         duties: ['psychologist'],
       });
-      await expect(gateway.assignmentResult(client, result)).resolves.toBe(true);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(
+        true,
+      );
       expect(delivery.claim).toHaveBeenCalledWith(
         claim.applicationId,
         claim.key,
         session,
       );
-      expect(delivery.report).toHaveBeenCalledWith(result.claimId, result.result);
+      expect(delivery.report).toHaveBeenCalledWith(
+        result.claimId,
+        result.result,
+      );
       gateway.handleDisconnect(client);
       connectionHandler(client);
-      await expect(gateway.assignmentResult(client, result)).resolves.toBe(false);
+      await expect(gateway.assignmentResult(client, result)).resolves.toBe(
+        false,
+      );
       expect(delivery.report).toHaveBeenCalledTimes(1);
     });
   });
@@ -215,5 +397,6 @@ function createClient(id: string, authorization?: string) {
     },
     emit: jest.fn(),
     disconnect: jest.fn(),
+    conn: { close: jest.fn() },
   };
 }
