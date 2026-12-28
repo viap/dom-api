@@ -59,6 +59,7 @@ describe('Остановка Nest до закрытия MongoDB', () => {
         messageModel: { db: { db: {} } },
         clock: () => new Date(),
         running: new Map(),
+        recoveries: new Set(),
         store: {
           assertReady: method === 'assertReady' ? pass : async () => undefined,
         },
@@ -125,6 +126,7 @@ describe('Остановка Nest до закрытия MongoDB', () => {
         onModuleInit: undefined,
         onApplicationBootstrap: undefined,
         running: new Map(),
+        recoveries: new Set(),
       });
       try {
         peer = createConnection(url.toString(), {

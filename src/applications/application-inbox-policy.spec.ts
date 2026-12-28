@@ -64,23 +64,35 @@ describe('Inbox shared status policy', () => {
       }),
     );
   });
-  it('reports all five statuses and gates new commands independently of old fields', () => {
-    expect(statusControl(sample(), false).options).toHaveLength(5);
-    for (const value of [undefined, '', 'TRUE', true, '1'])
-      expect(applicationCapabilities([Role.Admin], () => value)).toEqual({
-        quickStatus: false,
-        trashRead: true,
-        trashWrite: false,
-        purge: false,
-        restoreRegistration: false,
-      });
-    expect(applicationCapabilities([Role.Editor], () => 'true')).toEqual({
+  it('reports all five statuses and grants capabilities solely by role', () => {
+    expect(statusControl(sample()).options).toHaveLength(5);
+    expect(applicationCapabilities([Role.Admin])).toEqual({
+      quickStatus: true,
+      trashRead: true,
+      trashWrite: true,
+      purge: true,
+      restoreRegistration: true,
+    });
+    expect(applicationCapabilities([Role.Editor])).toEqual({
       quickStatus: true,
       trashRead: false,
       trashWrite: false,
       purge: false,
       restoreRegistration: false,
     });
+    expect(Object.values(applicationCapabilities([Role.User]))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+  });
+  it('keeps editor versions stable when pristine evidence is revoked', () => {
+    const row = sample();
+    expect(statusVersion({ ...row, purgePristine: true })).toBe(
+      statusVersion({ ...row, purgePristine: false }),
+    );
   });
   it('blocks all five quick statuses only while a registration write is pending', () => {
     const row = sample();
@@ -91,21 +103,22 @@ describe('Inbox shared status policy', () => {
         effects: [],
         reasons,
       }));
-    expect(statusControl(row, true).options).toHaveLength(5);
-    expect(statusControl(row, true).options).toEqual(options(true, []));
+    expect(statusControl(row).options).toHaveLength(5);
+    expect(statusControl(row).options).toEqual(options(true, []));
     row.registrationWrite = {
       key: 'registration-write',
       generation: 1,
       applicationId: row._id,
     };
-    expect(statusControl(row, true).options).toEqual(
+    expect(statusControl(row).options).toEqual(
       options(false, ['operation_pending']),
     );
     delete row.registrationWrite;
-    expect(statusControl(row, true).options).toEqual(options(true, []));
+    expect(statusControl(row).options).toEqual(options(true, []));
   });
   it('public recursive whitelist rejects private fields even inside persisted nested data', () => {
     const privateValue = {
+      purgePristine: true,
       initialNotification: { recipients: ['private-recipient'] },
       writeAttempt: { fingerprint: 'private-fingerprint' },
     };
@@ -138,7 +151,7 @@ describe('Inbox shared status policy', () => {
       source: { ...privateValue, utm: { campaign: 'safe', privateValue } },
     });
     expect(JSON.stringify(result)).not.toMatch(
-      /private-|initialNotification|writeAttempt/,
+      /private-|initialNotification|writeAttempt|purgePristine/,
     );
     expect(result.payload).toEqual({ message: 'Synthetic' });
     expect(result.source).toEqual({ utm: { campaign: 'safe' } });

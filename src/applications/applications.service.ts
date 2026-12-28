@@ -412,6 +412,7 @@ export class ApplicationsService
       domainId: context.domainId,
       ...(context.source ? { source: context.source } : {}),
       creationProtocolVersion: 1,
+      purgePristine: true,
       initialNotification: {
         state: 'pending',
         targetTitle: context.targetTitle,
@@ -742,17 +743,11 @@ export class ApplicationsService
   }
 
   capabilities(roles: Role[]) {
-    return applicationCapabilities(roles, (name) =>
-      this.configService.get(name),
-    );
+    return applicationCapabilities(roles);
   }
 
   private statusControl(row: Application & { _id?: unknown }) {
-    return statusControl(
-      row,
-      this.configService.get('APPLICATION_QUICK_STATUS_ENABLED') === 'true',
-      this.configService.get('JWT_SECRET'),
-    );
+    return statusControl(row, this.configService.get('JWT_SECRET'));
   }
 
   private async adminProjection(
@@ -1236,12 +1231,6 @@ export class ApplicationsService
       const admitted = current.writeAttempt?.key === attemptKey;
       if (
         quick &&
-        !admitted &&
-        this.configService.get('APPLICATION_QUICK_STATUS_ENABLED') !== 'true'
-      )
-        applicationError(403, 'application_feature_disabled');
-      if (
-        quick &&
         command.expectedVersion !== this.statusControl(current).version
       ) {
         applicationError(409, 'application_version_conflict');
@@ -1306,6 +1295,7 @@ export class ApplicationsService
         };
         const reserveUpdate = {
           $set: {
+            purgePristine: false,
             writeAttempt: {
               key: attemptKey,
               actorId,

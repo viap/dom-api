@@ -150,6 +150,7 @@ export class Application {
     unknown
   >[];
   @Prop() creationProtocolVersion?: number;
+  @Prop({ type: Boolean }) purgePristine?: boolean;
   @Prop({ type: Object }) initialNotification?: Record<string, unknown>;
   @Prop({ type: Object }) intakePending?: {
     key: string;

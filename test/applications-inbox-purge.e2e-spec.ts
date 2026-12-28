@@ -1,3 +1,12 @@
+import {
+  DeletionJournal,
+  JournalArchive,
+  retention,
+  sourceIdentity,
+  position,
+  readPinned,
+} from '@/applications/application-deletion-journal';
+import { restoreIntegrity } from '@/applications/application-restore-integrity';
 import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { ApplicationLifecycleService } from '@/applications/application-lifecycle.service';
@@ -14,12 +23,21 @@ import {
 } from './applications-inbox-lifecycle.helper';
 
 describe('A2 / DEL-01–04 guarded permanent removal', () => {
-  const savedFlags = Object.fromEntries(
-    ['APPLICATION_TRASH_ENABLED', 'APPLICATION_PURGE_ENABLED'].map((key) => [
-      key,
-      process.env[key],
-    ]),
-  );
+  const records = new Map<string, string>();
+  const archive: JournalArchive = {
+    init: async () => undefined,
+    list: async () => Array.from(records.keys()),
+    put: async (name, data) => {
+      records.set(name, data);
+    },
+    read: async (name) => records.get(name),
+    remove: async (name) => {
+      records.delete(name);
+    },
+  };
+  let journal: DeletionJournal;
+  let offset = 0;
+  const clock = () => Date.now() + offset;
   let f: InboxFixture;
   let service: ApplicationLifecycleService;
   const oid = (id: string) => new Types.ObjectId(id);
@@ -45,11 +63,12 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
     (await removalPreview(f, id)).actions.find((a) => a.action === 'purge');
 
   beforeAll(async () => {
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
-    process.env.APPLICATION_PURGE_ENABLED = 'true';
     f = await inboxFixture();
     service = f.module.get(ApplicationLifecycleService);
     await service.onApplicationShutdown();
+    journal = new DeletionJournal(f.peer.db, archive, clock);
+    (service as any).journalInstance = journal;
+    await journal.initialize(await sourceIdentity(f.peer.db));
     await f.module.get(ApplicationMessagesService).onApplicationShutdown();
     // The reservation races below inject their own competing writer.
     // Do not let the receipt sweep claim a pending intake in the same window.
@@ -64,19 +83,366 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
   }, 30000);
   afterEach(() => {
     jest.restoreAllMocks();
-    process.env.APPLICATION_PURGE_ENABLED = 'true';
   });
   afterAll(async () => {
     try {
-      await f?.close();
+      if (f)
+        await f.peer
+          .getClient()
+          .db('local')
+          .collection<{ _id: string }>('application_deletion_journal')
+          .deleteOne({ _id: f.peer.db.databaseName });
     } finally {
-      for (const [key, value] of Object.entries(savedFlags)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
+      await f?.close();
     }
   });
 
+  it.each(['mistake', 'test', 'spam', 'duplicate'])(
+    'J1: records only technical fields for %s',
+    async (reason) => {
+      const id = await createInboxApplication(f);
+      const body = { ...(await lifecycleCommand(f, id, 'purge')), reason };
+      await purge(id, body, 'editor').expect(403);
+      expect(
+        (await journal.read()).entries.some((e) => e.applicationId === id),
+      ).toBe(false);
+      await purge(id, body).expect(200);
+      const rows = (await journal.read()).entries.filter(
+        (e) => e.applicationId === id,
+      );
+      expect(rows).toEqual([
+        {
+          applicationId: id,
+          actorId: f.actors.admin.id,
+          reason,
+          key: expect.stringMatching(/^[0-9a-f]{64}$/),
+          phase: 'confirmed',
+          startedAt: expect.any(Number),
+          readyAt: expect.any(Number),
+          deletedAt: expect.any(Number),
+          confirmedAt: expect.any(Number),
+          expiresAt: expect.any(Number),
+        },
+      ]);
+      expect(rows[0].expiresAt - rows[0].deletedAt).toBe(retention);
+      expect(await journal.transition(rows[0], 'confirmed')).toEqual(rows[0]);
+    },
+  );
+
+  it('J2: unavailable journal blocks only purge before reservation', async () => {
+    const id = await createInboxApplication(f);
+    const body = await lifecycleCommand(f, id, 'purge');
+    jest.spyOn(archive, 'list').mockRejectedValue(new Error('offline'));
+    expect(await action(id)).toMatchObject({
+      allowed: false,
+      reasons: ['journal_unavailable'],
+    });
+    const result = await purge(id, body).expect(503);
+    expect(result.body).toMatchObject({
+      code: 'application_journal_unavailable',
+      retryable: false,
+    });
+    expect((await parent(id)).lifecycleOperation).toBeUndefined();
+    expect((await copies(id))[0].dispatchClosed).toBeFalsy();
+    await sendLifecycle(
+      f,
+      id,
+      'trash',
+      await lifecycleCommand(f, id, 'trash'),
+    ).expect(200);
+    await sendLifecycle(
+      f,
+      id,
+      'restore',
+      await lifecycleCommand(f, id, 'restore'),
+    ).expect(200);
+    await patch(id).expect(200);
+  });
+
+  it.each(['pending', 'ready', 'confirmed'])(
+    'J2: lost archive write acknowledgement at %s',
+    async (phase) => {
+      const id = await createInboxApplication(f);
+      const body = await lifecycleCommand(f, id, 'purge');
+      const write = archive.put;
+      let failed = false;
+      jest.spyOn(archive, 'put').mockImplementation(async (name, data) => {
+        await write(name, data);
+        if (!failed && JSON.parse(data).entries.at(-1).phase === phase) {
+          failed = true;
+          throw new Error('lost acknowledgement');
+        }
+      });
+      await purge(id, body).expect(202);
+      expect(failed).toBe(true);
+      expect(await journal.available()).toBe(false);
+      if (phase === 'pending') {
+        expect((await copies(id))[0].dispatchClosed).toBeFalsy();
+        await purge(id, { ...body, reason: 'spam' }).expect(409);
+      }
+      if (phase === 'confirmed') expect(await parent(id)).toBeNull();
+      else expect(await parent(id)).toBeTruthy();
+      await Promise.all([service.recover(), service.recover()]);
+      await service.recover();
+      expect(await parent(id)).toBeNull();
+      expect(records.size).toBe(1);
+      expect(
+        (await journal.read()).entries.filter((e) => e.applicationId === id),
+      ).toEqual([
+        expect.objectContaining({ phase: 'confirmed', reason: 'mistake' }),
+      ]);
+    },
+  );
+
+  it('J2: restart after physical deletion without confirmation preserves the time interval', async () => {
+    const id = await createInboxApplication(f);
+    const body = await lifecycleCommand(f, id, 'purge');
+    const transition = journal.transition.bind(journal);
+    jest
+      .spyOn(journal, 'transition')
+      .mockImplementation(async (intent, phase) => {
+        if (phase === 'confirmed') throw new Error('interrupted after delete');
+        return transition(intent, phase);
+      });
+    await purge(id, body).expect(202);
+    expect(await parent(id)).toBeNull();
+    expect((await journal.read()).entries.at(-1).phase).toBe('ready');
+    journal = new DeletionJournal(f.peer.db, archive, clock);
+    (service as any).journalInstance = journal;
+    await service.recover();
+    const entry = (await journal.read()).entries.at(-1);
+    expect(entry).toMatchObject({
+      phase: 'confirmed',
+      deletedAt: null,
+      applicationId: id,
+      expiresAt: entry.readyAt + retention,
+    });
+    await service.recover();
+    expect((await journal.read()).entries.at(-1)).toEqual(entry);
+  });
+  it('J2: detects rollback on each side of every durable phase', async () => {
+    const rows = f.peer
+      .getClient()
+      .db('local')
+      .collection<{ _id: string; head: string; snapshot: any }>(
+        'application_deletion_journal',
+      );
+    const key = { _id: f.peer.db.databaseName };
+    const intent = {
+      applicationId: String(new Types.ObjectId()),
+      actorId: f.actors.admin.id,
+      reason: 'test' as const,
+      key: 'f'.repeat(64),
+    };
+    for (const phase of ['pending', 'ready', 'confirmed'] as const) {
+      const before = await rows.findOne(key);
+      await journal.transition(intent, phase);
+      const after = await rows.findOne(key);
+      await rows.replaceOne(key, before);
+      try {
+        expect(await journal.available()).toBe(false);
+      } finally {
+        await rows.replaceOne(key, after);
+      }
+      records.clear();
+      records.set(before.head, JSON.stringify(before.snapshot));
+      try {
+        expect(await journal.available()).toBe(false);
+      } finally {
+        records.clear();
+        records.set(after.head, JSON.stringify(after.snapshot));
+      }
+      expect(await journal.available()).toBe(true);
+    }
+  });
+  it('J3: rejects rollback, expires at exactly 90 days and retains no earlier snapshots', async () => {
+    const id = await createInboxApplication(f);
+    const body = await lifecycleCommand(f, id, 'purge');
+    const former = await journal.read();
+    await purge(id, body).expect(200);
+    const current = await journal.read();
+    const entry = current.entries.at(-1);
+    const pinned = position(current);
+    records.clear();
+    records.set(position(former), JSON.stringify(former));
+    expect(await journal.available()).toBe(false);
+    await expect(readPinned(archive, pinned)).rejects.toThrow();
+    records.clear();
+    records.set(pinned, JSON.stringify(current));
+    try {
+      const before = new DeletionJournal(
+        f.peer.db,
+        archive,
+        () => entry.expiresAt - 1,
+      );
+      await before.maintenance();
+      expect((await before.read()).entries).toContainEqual(entry);
+      const lastHead = (await before.checkpoint()).head;
+      const at = new DeletionJournal(f.peer.db, archive, () => entry.expiresAt);
+      expect((await at.read()).entries).toEqual([]);
+      expect((await at.checkpoint()).head).toBe(lastHead);
+      expect(await at.available()).toBe(true);
+      await at.maintenance();
+      expect(records.size).toBe(1);
+      const snapshot = JSON.parse([...records.values()][0]);
+      expect(snapshot.entries).toHaveLength(0);
+      expect(snapshot.since).toBeGreaterThan(former.since);
+      expect(snapshot.gap).toBeUndefined();
+    } finally {
+      offset = retention;
+    }
+  });
+  it('J3: expiry during confirmation preserves the exact time and a gap starts only new coverage', async () => {
+    let now = clock();
+    const offline = new DeletionJournal(f.peer.db, archive, () => now);
+    const intent = () => ({
+      actorId: f.actors.admin.id,
+      applicationId: String(new Types.ObjectId()),
+      key: randomUUID().replace(/-/g, '').repeat(2),
+      reason: 'test' as const,
+    });
+    const a = intent(),
+      b = intent();
+    const start = async (item) => {
+      await offline.transition(item, 'pending');
+      await offline.transition(item, 'ready');
+    };
+    await start(a);
+    await offline.transition(a, 'confirmed');
+    now += 1000;
+    await start(b);
+    now += retention - 1000;
+    expect((await offline.transition(b, 'confirmed')).deletedAt).toBe(now);
+    expect((await offline.read()).entries.map((e) => e.applicationId)).toEqual([
+      b.applicationId,
+    ]);
+    await offline.transition(intent(), 'pending');
+    now += retention;
+    const local = f.peer
+      .getClient()
+      .db('local')
+      .collection<{ _id: string }>('application_deletion_journal');
+    const bindingBefore = await sourceIdentity(f.peer.db);
+    const restoreLocal = async (pinned: string) => {
+      await local.deleteOne({ _id: f.peer.db.databaseName });
+      await expect(readPinned(archive, pinned, now)).rejects.toThrow();
+      await offline.recoverCopy(
+        f.peer.db.databaseName,
+        pinned,
+        bindingBefore,
+        bindingBefore,
+      );
+      expect(await offline.available()).toBe(false);
+      await expect(offline.checkpoint()).rejects.toThrow();
+    };
+    await restoreLocal(Array.from(records.keys())[0]);
+    const write = archive.put;
+    let availableDuringGap: boolean;
+    jest.spyOn(archive, 'put').mockImplementationOnce(async (name, data) => {
+      availableDuringGap = await offline.available();
+      await write(name, data);
+    });
+    await expect(offline.maintenance()).rejects.toThrow();
+    expect(availableDuringGap).toBe(false);
+    await restoreLocal(Array.from(records.keys())[0]);
+    expect(await offline.available()).toBe(false);
+    const { head, binding } = await offline.gapPosition();
+    const old = await createInboxApplication(f);
+    await setParent(old, {
+      lifecycleOperation: {
+        action: 'purge',
+        phase: 'admitted',
+        startedAt: new Date(Date.now() - retention - 1000),
+        key: 'expired',
+        owner: { host: 'unknown' },
+      },
+    });
+    const resolution = 'c'.repeat(64);
+    await expect(
+      offline.startCoverage('stale', binding, resolution),
+    ).rejects.toThrow();
+    await expect(offline.startCoverage(head, binding, '')).rejects.toThrow();
+    await offline.startCoverage(head, binding, resolution);
+    expect(await offline.read()).toMatchObject({
+      since: now,
+      resolution,
+      entries: [],
+    });
+    await expect(
+      offline.startCoverage(head, binding, resolution),
+    ).rejects.toThrow();
+    offset = now - Date.now();
+    await service.recover();
+    expect((await parent(old)).lifecycleOperation.phase).toBe('admitted');
+  });
+  it('J2: availability does not queue behind remote reads in another transition', async () => {
+    const first = archive.list;
+    let release: () => void;
+    let started: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    jest.spyOn(archive, 'list').mockImplementationOnce(async () => {
+      started();
+      await hold;
+      return first();
+    });
+    const waiting = journal.read();
+    await entered;
+    try {
+      expect(await journal.available()).toBe(true);
+    } finally {
+      release();
+      await waiting;
+    }
+  });
+  it('J2: refuses a dependency after admission before creating a pending entry', async () => {
+    const id = await createInboxApplication(f);
+    const body = await lifecycleCommand(f, id, 'purge');
+    const move = (service as any).phase.bind(service);
+    jest
+      .spyOn(service as any, 'phase')
+      .mockImplementation(async (...args: any[]) => {
+        await move(...args);
+        if (args[2] === 'admitted')
+          await setParent(id, { notes: [{ text: 'added' }] });
+      });
+    await purge(id, body).expect(409);
+    expect((await parent(id)).lifecycleOperation).toBeUndefined();
+    expect((await copies(id))[0].dispatchClosed).toBeFalsy();
+    expect(
+      (await journal.read()).entries.some((e) => e.applicationId === id),
+    ).toBe(false);
+  });
+  it('J2: slow publication returns pending, then the original work settles once', async () => {
+    const id = await createInboxApplication(f);
+    const body = await lifecycleCommand(f, id, 'purge');
+    const write = archive.put;
+    let release: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    jest.spyOn(archive, 'put').mockImplementationOnce(async (name, data) => {
+      await slow;
+      await write(name, data);
+    });
+    try {
+      await purge(id, body).expect(202);
+      expect(await journal.available()).toBe(true);
+      expect((await parent(id)).lifecycleOperation.phase).toBe('admitted');
+      expect((await copies(id))[0].dispatchClosed).toBeFalsy();
+    } finally {
+      release();
+    }
+    await service.recover();
+    expect(await parent(id)).toBeNull();
+    expect(
+      (await journal.read()).entries.filter((e) => e.applicationId === id),
+    ).toEqual([expect.objectContaining({ phase: 'confirmed' })]);
+  }, 15000);
   it('MSG-04: подтверждает остановку всего сообщения A + B и сохраняет независимые выдачи B', async () => {
     const a = await createInboxApplication(f);
     const b = await createInboxApplication(f);
@@ -284,6 +650,7 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
   });
   it.each([
     { creationProtocolVersion: null },
+    { purgePristine: null },
     { status: 'accepted' },
     { initialNotification: { state: 'pending' } },
     { initialNotification: { state: 'cancelled' } },
@@ -343,7 +710,7 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
     expect((await action(id)).allowed).toBe(false);
   });
   it.each(['admitted', 'issues_closed', 'copies_removed', 'absence_verified'])(
-    'resumes after durable %s with disabled gate and rejects later writers',
+    'resumes after durable %s with the same journal and rejects later writers',
     async (phase) => {
       const id = await createInboxApplication(f);
       const body = await lifecycleCommand(f, id, 'purge');
@@ -367,7 +734,6 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
           .collection('applicationeditoroperations')
           .countDocuments({ applicationId: { $in: [id, oid(id)] } }),
       ).toBe(0);
-      process.env.APPLICATION_PURGE_ENABLED = 'false';
       await service.recover();
       expect(await copies(id)).toHaveLength(0);
       expect(await parent(id)).toBeNull();
@@ -427,31 +793,77 @@ describe('A2 / DEL-01–04 guarded permanent removal', () => {
       expect(await copies(id)).toHaveLength(0);
     },
   );
-  it('rechecks under the fence after verifying absence, before deleting the parent', async () => {
-    const id = await createInboxApplication(f);
-    const body = await lifecycleCommand(f, id, 'purge');
-    const move = (service as any).phase.bind(service);
-    jest
-      .spyOn(service as any, 'phase')
-      .mockImplementation(async (...args: any[]) => {
-        await move(...args);
-        if (args[2] === 'absence_verified')
-          await f.peer
-            .collection('applicationeditoroperations')
-            .insertOne({ applicationId: oid(id), action: 'interrupted' });
-      });
-    expect((await purge(id, body).expect(202)).body.state).toBe('pending');
-    expect((await parent(id)).lifecycleOperation.phase).toBe(
-      'absence_verified',
-    );
-    await service.recover();
-    expect(await parent(id)).not.toBeNull();
-    expect(
+  it.each(['issues_closed', 'absence_verified'])(
+    'rechecks under the fence and preserves restore integrity after cancellation at %s',
+    async (phase) => {
+      const before = await restoreIntegrity(f.peer.db);
+      const id = await createInboxApplication(f);
+      const body = await lifecycleCommand(f, id, 'purge');
+      const move = (service as any).phase.bind(service);
+      jest
+        .spyOn(service as any, 'phase')
+        .mockImplementation(async (...args: any[]) => {
+          await move(...args);
+          if (args[2] === phase)
+            await f.peer
+              .collection('applicationeditoroperations')
+              .insertOne({ applicationId: oid(id), action: 'interrupted' });
+        });
+      expect((await purge(id, body).expect(202)).body.state).toBe('pending');
+      expect((await parent(id)).lifecycleOperation.phase).toBe(phase);
+      await service.recover();
+      expect(await parent(id)).not.toBeNull();
+      expect(
+        await f.peer
+          .collection('applicationeditoroperations')
+          .countDocuments({ applicationId: oid(id) }),
+      ).toBe(1);
+      // The operator first reconciles the competing writer. Its receipt
+      // remains a dependency, but its outcome is no longer unknown.
       await f.peer
         .collection('applicationeditoroperations')
-        .countDocuments({ applicationId: oid(id) }),
-    ).toBe(1);
-  });
+        .updateOne(
+          { applicationId: oid(id), action: 'interrupted' },
+          { $set: { errorCode: 'application_busy' } },
+        );
+      const { key } = (await parent(id)).lifecycleOperation;
+      const { head } = await journal.checkpoint();
+      const binding = await sourceIdentity(f.peer.db);
+      const approval = 'e'.repeat(64);
+      await expect(
+        journal.cancelPurge('wrong', binding, key, approval),
+      ).rejects.toThrow();
+      await expect(
+        journal.cancelPurge(head, binding, key, ''),
+      ).rejects.toThrow();
+      expect((await parent(id)).lifecycleOperation.key).toBe(key);
+      await journal.cancelPurge(head, binding, key, approval);
+      expect((await parent(id)).lifecycleOperation).toBeUndefined();
+      expect((await parent(id)).purgePristine).toBe(false);
+      expect(
+        (await journal.read()).entries.some((e) => e.applicationId === id),
+      ).toBe(false);
+      await journal.cancelPurge(
+        (
+          await journal.checkpoint()
+        ).head,
+        binding,
+        key,
+        approval,
+      );
+      expect(
+        (await parent(id)).lifecycleReceipts.filter((r) => r.key === key),
+      ).toHaveLength(1);
+      await purge(id, body).expect(409);
+      const kept = phase === 'issues_closed';
+      expect((await parent(id)).initialNotification.state).toBe(
+        kept ? 'created' : 'cancelled',
+      );
+      expect(await copies(id)).toHaveLength(kept ? 1 : 0);
+      if (kept) expect((await copies(id))[0].dispatchClosed).toBe(true);
+      expect(await restoreIntegrity(f.peer.db)).toEqual(before);
+    },
+  );
   it.each([
     'missing',
     'unexpected',

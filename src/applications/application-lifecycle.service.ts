@@ -1,3 +1,8 @@
+import {
+  DeletionJournal,
+  retention,
+  requireJournal,
+} from '@/applications/application-deletion-journal';
 import { EventRegistrationService } from '@/events/event-registration.service';
 import { applicationRegistrationIdentity } from '@/applications/application-registration';
 import {
@@ -23,7 +28,6 @@ import { Role } from '@/roles/enums/roles.enum';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
 import { ApplicationHandoffService } from '@/applications/application-handoff.service';
 import {
-  applicationCapabilities,
   applicationError,
   ApplicationCommandReceipt,
   ApplicationLifecycleOperation,
@@ -72,6 +76,12 @@ const owner = {
 };
 const active = new Set<string>();
 function ownerStopped(op: ApplicationLifecycleOperation) {
+  // A new coverage interval cannot authorize replay of a dropped intention.
+  if (
+    op.action === 'purge' &&
+    !(new Date(op.startedAt).getTime() + retention > Date.now())
+  )
+    return false;
   if (op.uncertain || !op.owner || op.owner.host !== owner.host) return false;
   if (active.has(op.key)) return false;
   if (op.owner.instance === owner.instance) return true;
@@ -104,6 +114,7 @@ const snapshot = (row: Row) => ({
       'trash',
       'registrationCancelledAt',
       'initialNotification',
+      'purgePristine',
       'lifecycleGeneration',
       'lifecycleReceipts',
     ].map((key) => ({
@@ -180,6 +191,13 @@ export class ApplicationLifecycleService
     BeforeApplicationShutdown,
     OnApplicationShutdown
 {
+  private journalInstance?: DeletionJournal;
+  private journalSweep?: Promise<void>;
+  private readonly recoveries = new Set<Promise<unknown>>();
+  private nextSweepAt = 0;
+  private get journal() {
+    return (this.journalInstance ??= new DeletionJournal(this.db));
+  }
   private shutdownStarted = false;
   private readonly logger = new Logger(ApplicationLifecycleService.name);
   private timer?: NodeJS.Timeout;
@@ -207,7 +225,17 @@ export class ApplicationLifecycleService
   }
   private async recoverSafely() {
     try {
-      await this.recover();
+      await this.recover(false, Date.now() >= this.nextSweepAt);
+      if (!this.journalSweep && Date.now() >= this.nextSweepAt) {
+        this.nextSweepAt = Date.now() + 30000;
+        this.journalSweep = this.resumeDeletions()
+          .catch(() => {
+            this.logger.warn('Deletion journal requires reconciliation');
+          })
+          .finally(() => {
+            this.journalSweep = undefined;
+          });
+      }
     } catch (error) {
       this.logger.warn(
         `Lifecycle recovery: ${
@@ -239,6 +267,8 @@ export class ApplicationLifecycleService
     this.stopping = true;
     clearInterval(this.timer);
     await this.sweep;
+    await this.journalSweep;
+    await Promise.allSettled(this.recoveries);
     await Promise.allSettled(this.running.values());
   }
   assertAdmin(actor: UserContext) {
@@ -304,13 +334,10 @@ export class ApplicationLifecycleService
   }
   private async inspect(row: Row, ownKey?: string) {
     const facts = await this.facts(row);
-    const flags = ownKey
-      ? { trashWrite: true, restoreRegistration: true, purge: true }
-      : applicationCapabilities([Role.Admin], (name) => this.config.get(name));
     return {
       facts,
       version: lifecycleVersion(row, facts, this.secret),
-      actions: lifecycleActions(row, facts, flags, ownKey),
+      actions: lifecycleActions(row, facts, ownKey),
     };
   }
   async preview(id: string, actor: UserContext): Promise<RemovalPreview> {
@@ -327,6 +354,11 @@ export class ApplicationLifecycleService
       return { applicationId: id, state: 'absent', actions: [] };
     }
     const preview = await this.inspect(row);
+    const purge = preview.actions.find((a) => a.action === 'purge');
+    if (purge?.allowed && !(await this.journal.available())) {
+      purge.allowed = false;
+      purge.reasons.push('journal_unavailable');
+    }
     return {
       applicationId: String(row._id),
       state: row.trash ? 'trash' : 'inbox',
@@ -364,8 +396,6 @@ export class ApplicationLifecycleService
       applicationError(409, 'application_removal_forbidden');
     if (reasons.includes('registration_unavailable'))
       applicationError(409, 'application_registration_unavailable');
-    if (reasons.includes('feature_disabled'))
-      applicationError(403, 'application_feature_disabled');
     applicationError(409, 'application_version_conflict');
   }
   private receipt(
@@ -428,19 +458,8 @@ export class ApplicationLifecycleService
     if (row.lifecycleOperation?.key === key) {
       if (row.lifecycleOperation.fingerprint !== fingerprint)
         applicationError(409, 'application_operation_conflict');
-      return this.finish(row);
+      return this.httpResult(row);
     }
-    const capabilities = applicationCapabilities(actor.roles, (name) =>
-      this.config.get(name),
-    );
-    if (
-      !capabilities.trashWrite ||
-      (action === 'purge' && !capabilities.purge) ||
-      (action === 'restore' &&
-        (command as RestoreApplicationCommand).registration === 'restore' &&
-        !capabilities.restoreRegistration)
-    )
-      applicationError(403, 'application_feature_disabled');
     if (action === 'purge' && purgeBlockers(row).length)
       applicationError(409, 'application_removal_forbidden');
     const checked = await this.inspect(row);
@@ -457,6 +476,8 @@ export class ApplicationLifecycleService
       commandDigest(orderedEffects(command.confirmedEffects))
     )
       applicationError(409, 'application_effects_changed');
+    if (action === 'purge' && !(await this.journal.available()))
+      applicationError(503, 'application_journal_unavailable', false);
     const user = await this.db
       .collection('users')
       .findOne(
@@ -480,6 +501,9 @@ export class ApplicationLifecycleService
       owner,
       effects: selected.effects,
       handoff: row.handoff,
+      ...(action === 'purge'
+        ? { reason: (command as PurgeApplicationCommand).reason }
+        : {}),
       ...(action === 'restore'
         ? { registration: (command as RestoreApplicationCommand).registration }
         : {}),
@@ -518,7 +542,28 @@ export class ApplicationLifecycleService
     }
     if (!reserved) applicationError(409, 'application_busy');
     // finish() takes ownership synchronously, before the next await.
-    return this.finish(reserved);
+    return this.httpResult(reserved);
+  }
+  private async httpResult(row: Row) {
+    const work = this.finish(row);
+    const operation = row.lifecycleOperation;
+    if (operation.action !== 'purge') return work;
+    // The reservation is durable. Never cancel or retry an accepted deletion
+    // just because the encrypted archive takes longer than the HTTP budget.
+    let timer: NodeJS.Timeout;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<ApplicationCommandReceipt>((resolve) => {
+          timer = setTimeout(
+            () => resolve(this.receipt(row, operation, 'pending')),
+            4000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   private fence(row: Row, operation: ApplicationLifecycleOperation) {
     return {
@@ -526,6 +571,8 @@ export class ApplicationLifecycleService
       'lifecycleOperation.key': operation.key,
       'lifecycleOperation.generation': operation.generation,
       'lifecycleOperation.phase': operation.phase,
+      'lifecycleOperation.owner.instance': operation.owner.instance,
+      'lifecycleOperation.fingerprint': operation.fingerprint,
     };
   }
   private async phase(
@@ -714,16 +761,41 @@ export class ApplicationLifecycleService
     };
   }
   private async advancePurge(row: Row, op: ApplicationLifecycleOperation) {
-    // No tombstone. Each retry re-reads the parent and reverse links. Once
-    // effects may have started, a discrepancy keeps the fence for recovery.
+    // Old operations without a recorded reason require operator investigation.
+    requireJournal(
+      op.reason &&
+        op.key === commandDigest([op.actorId, String(row._id), op.operationId]),
+    );
+    const intent = {
+      applicationId: String(row._id),
+      actorId: op.actorId,
+      key: op.key,
+      reason: op.reason,
+    };
     const check = await this.inspect(row, op.key);
-    this.assertAllowed(this.selectAction(check.actions, 'purge'));
+    const action = this.selectAction(check.actions, 'purge');
+    // Admitted can also mean we crashed just after writing pending.
+    // Only release an untouched reservation after checking both copies.
+    if (
+      !action.allowed &&
+      op.phase === 'admitted' &&
+      !op.uncertain &&
+      !(await this.journal.read()).entries.some(
+        (e) => e.applicationId === intent.applicationId || e.key === intent.key,
+      )
+    ) {
+      await this.reject(row, op, 'application_removal_forbidden');
+      return false;
+    }
+    this.assertAllowed(action);
     if (op.phase === 'admitted') {
+      await this.journal.transition(intent, 'pending');
       await closeApplicationDeliveries(this.db, row._id, op.key, op.generation);
       await this.phase(row, op, 'issues_closed');
       return false;
     }
     if (op.phase === 'issues_closed') {
+      await this.journal.ensure(intent, 'pending');
       await removeApplicationNotificationCopies(
         this.db,
         row._id,
@@ -744,6 +816,21 @@ export class ApplicationLifecycleService
     }
     if (op.phase !== 'absence_verified')
       applicationError(409, 'application_busy');
+    await this.journal.transition(intent, 'ready');
+    // The off-host acknowledgement may have taken time. Re-read under the
+    // same owner and reject a new dependency or a changed generation.
+    const current = await this.rows.findOne({
+      ...this.fence(row, op),
+      ...snapshot(row),
+      lifecycleGeneration: op.generation,
+    });
+    requireJournal(current);
+    const fresh = await this.inspect(current, op.key);
+    this.assertAllowed(this.selectAction(fresh.actions, 'purge'));
+    requireJournal(
+      !fresh.facts.deliveries.creationCopies &&
+        !fresh.facts.deliveries.serviceIssues,
+    );
     const free = unownedApplication();
     delete free.lifecycleOperation;
     const result = await this.rows.deleteOne({
@@ -752,6 +839,9 @@ export class ApplicationLifecycleService
       ...free,
       ...snapshot(row),
       'lifecycleOperation.action': 'purge',
+      'lifecycleOperation.actorId': op.actorId,
+      'lifecycleOperation.reason': op.reason,
+      purgePristine: true,
       'lifecycleOperation.uncertain': { $ne: true },
       lifecycleGeneration: op.generation,
       creationProtocolVersion: 1,
@@ -767,7 +857,9 @@ export class ApplicationLifecycleService
       formType: row.formType,
       payload: row.payload,
     });
-    return result.deletedCount === 1;
+    if (result.deletedCount !== 1) return false;
+    await this.journal.transition(intent, 'confirmed');
+    return true;
   }
   private async applyVisibility(row: Row, op: ApplicationLifecycleOperation) {
     const update: mongo.UpdateFilter<Application> = {
@@ -799,12 +891,64 @@ export class ApplicationLifecycleService
       await this.registrations.visibility(row, op, update);
     else await this.rows.updateOne(this.fence(row, op), update);
   }
-  async recover() {
+  private async resumeDeletions() {
+    const pending = await this.journal.maintenance();
+    for (const entry of pending) {
+      if (active.has(entry.key)) continue;
+      if (Date.now() - entry.startedAt > 300000)
+        this.logger.warn('Delayed deletion requires reconciliation');
+      const id = this.id(entry.applicationId);
+      const parent = await this.rows.findOne({ _id: id });
+      if (parent) {
+        const op = parent.lifecycleOperation;
+        if (
+          op?.action !== 'purge' ||
+          op.key !== entry.key ||
+          op.actorId !== entry.actorId ||
+          op.reason !== entry.reason
+        )
+          this.logger.warn('Journal reservation mismatch');
+        continue;
+      }
+      if (entry.phase !== 'ready') {
+        this.logger.warn('Missing parent before deletion readiness');
+        continue;
+      }
+      const [deliveries, therapy, receipt] = await Promise.all([
+        inspectApplicationDeliveries(this.db, id),
+        therapyReverseLookupCursor(this.db, id).hasNext(),
+        receiptReverseLookupCursor(this.db, id).hasNext(),
+      ]);
+      if (
+        therapy ||
+        receipt ||
+        deliveries.history ||
+        deliveries.ambiguous ||
+        deliveries.creationCopies ||
+        deliveries.serviceIssues ||
+        deliveries.unresolvedNotices ||
+        deliveries.reconciliations.length ||
+        (await this.rows.findOne({ _id: id }))
+      ) {
+        this.logger.warn('Unresolved deletion dependencies');
+        continue;
+      }
+      await this.journal.transition(entry, 'confirmed', true);
+    }
+  }
+  async recover(waitForJournal = true, retryPurge = true) {
     const cursor = lifecycleRecoveryCursor(this.db);
     try {
       for await (const row of cursor) {
         try {
-          await this.finish(row);
+          if (!waitForJournal && row.lifecycleOperation.action === 'purge') {
+            if (retryPurge && !active.has(row.lifecycleOperation.key)) {
+              const task = this.finish(row)
+                .catch(() => this.logger.warn('Deletion recovery deferred'))
+                .finally(() => this.recoveries.delete(task));
+              this.recoveries.add(task);
+            }
+          } else await this.finish(row);
         } catch (error) {
           this.logger.warn(
             `Lifecycle recovery item: ${
@@ -816,5 +960,6 @@ export class ApplicationLifecycleService
     } finally {
       await cursor.close();
     }
+    if (waitForJournal) await this.resumeDeletions();
   }
 }

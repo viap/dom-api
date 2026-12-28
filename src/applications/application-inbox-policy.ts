@@ -66,6 +66,7 @@ export interface ApplicationLifecycleOperation {
   effects: ApplicationEffect[];
   operationId: string;
   registration?: 'keep_cancelled' | 'restore';
+  reason?: 'mistake' | 'test' | 'spam' | 'duplicate';
   actorName: string;
   handoff?: import('@/applications/types/application-handoff').ApplicationHandoff;
   owner: { host: string; pid: number; instance: string; startedAt?: Date };
@@ -106,21 +107,15 @@ export function applicationError(
     status,
   );
 }
-export function applicationCapabilities(
-  roles: Role[],
-  get: (name: string) => unknown,
-) {
+export function applicationCapabilities(roles: Role[]) {
   const staff = roles.includes(Role.Admin) || roles.includes(Role.Editor);
   const admin = roles.includes(Role.Admin);
-  const enabled = (name: string) => get(name) === 'true';
-  const trash = admin && enabled('APPLICATION_TRASH_ENABLED');
   return {
-    quickStatus: staff && enabled('APPLICATION_QUICK_STATUS_ENABLED'),
+    quickStatus: staff,
     trashRead: admin,
-    trashWrite: trash,
-    purge: trash && enabled('APPLICATION_PURGE_ENABLED'),
-    restoreRegistration:
-      trash && enabled('APPLICATION_REGISTRATION_RESTORE_ENABLED'),
+    trashWrite: admin,
+    purge: admin,
+    restoreRegistration: admin,
   };
 }
 export function statusEffects(
@@ -192,11 +187,9 @@ export function statusVersion(
 }
 export function statusControl(
   row: Application & { _id?: unknown },
-  enabled: boolean,
   secret?: string,
 ): ApplicationStatusControl {
   const reasons = [
-    ...(!enabled ? ['feature_disabled'] : []),
     ...(row.trash ? ['application_trashed'] : []),
     ...(row.registrationWrite ||
     row.writeAttempt ||
