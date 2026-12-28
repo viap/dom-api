@@ -1,4 +1,4 @@
-import { OnModuleInit } from '@nestjs/common';
+import { BeforeApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -23,7 +23,6 @@ import {
 // The gateway serves only dom-bot: notification batches carry applicant
 // contacts and receipts act on behalf of users. dom-web has no socket client.
 // ponytail: in-memory socket set, correct only with a single pm2 fork.
-const botSockets = new Set<string>();
 const webSocketPort = process.env.WEBSOCKET_PORT
   ? parseInt(process.env.WEBSOCKET_PORT)
   : 3004;
@@ -38,7 +37,12 @@ const webSocketPort = process.env.WEBSOCKET_PORT
     methods: ['GET', 'POST'],
   },
 })
-export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
+export class WsGateway
+  implements OnModuleInit, OnGatewayDisconnect, BeforeApplicationShutdown
+{
+  private readonly botSockets = new Set<string>();
+  private readonly running = new Set<Promise<void>>();
+  private stopping = false;
   private readonly assignmentSockets = new Set<string>();
   @WebSocketServer()
   server: Server;
@@ -53,7 +57,13 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
       const initClient = extractApiClientFromHeaders(client.handshake.headers);
 
       if (isTrustedApiClient(initClient, 'BOT')) {
-        botSockets.add(client.id);
+        if (this.stopping) {
+          // A server disconnect disables automatic reconnection in Socket.IO.
+          // A valid bot must be able to reconnect to the replacement process.
+          client.conn.close();
+          return;
+        }
+        this.botSockets.add(client.id);
         client.emit('inited', {
           clientId: client.id,
           apiClient: initClient.name,
@@ -68,8 +78,33 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
   }
 
   handleDisconnect(client: Socket) {
-    botSockets.delete(client.id);
+    this.botSockets.delete(client.id);
     this.assignmentSockets.delete(client.id);
+  }
+
+  async beforeApplicationShutdown(): Promise<void> {
+    this.stopping = true;
+    await Promise.all(this.running);
+  }
+
+  private async runHandler<T, F>(
+    fallback: F,
+    work: () => Promise<T>,
+  ): Promise<T | F> {
+    if (this.stopping) return fallback;
+    // Register before invoking work, including synchronous failures. Completion
+    // tokens never reject; the original handler still returns its own error.
+    let finish: () => void;
+    const completion = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    this.running.add(completion);
+    try {
+      return await work();
+    } finally {
+      this.running.delete(completion);
+      finish();
+    }
   }
 
   @SubscribeMessage('application-assignments/due')
@@ -77,14 +112,16 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() input: unknown,
   ) {
-    if (!botSockets.has(client.id)) return false;
-    const { value, error } = assignmentsDueSchema.validate(input);
-    if (error || !value) return false;
-    this.assignmentSockets.add(client.id);
-    return {
-      capability: assignmentCapability,
-      candidates: await this.assignmentDelivery.due(value.sessions),
-    };
+    return this.runHandler(false as const, async () => {
+      if (!this.botSockets.has(client.id)) return false;
+      const { value, error } = assignmentsDueSchema.validate(input);
+      if (error || !value) return false;
+      this.assignmentSockets.add(client.id);
+      return {
+        capability: assignmentCapability,
+        candidates: await this.assignmentDelivery.due(value.sessions),
+      };
+    });
   }
 
   @SubscribeMessage('application-assignments/claim')
@@ -92,16 +129,21 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() input: unknown,
   ) {
-    if (!botSockets.has(client.id) || !this.assignmentSockets.has(client.id))
-      return false;
-    const { value, error } = assignmentClaimSchema.validate(input);
-    return error || !value
-      ? false
-      : (await this.assignmentDelivery.claim(
-          value.applicationId,
-          value.key,
-          value.session,
-        )) ?? false;
+    return this.runHandler(false as const, async () => {
+      if (
+        !this.botSockets.has(client.id) ||
+        !this.assignmentSockets.has(client.id)
+      )
+        return false;
+      const { value, error } = assignmentClaimSchema.validate(input);
+      return error || !value
+        ? false
+        : (await this.assignmentDelivery.claim(
+            value.applicationId,
+            value.key,
+            value.session,
+          )) ?? false;
+    });
   }
 
   @SubscribeMessage('application-assignments/result')
@@ -109,12 +151,17 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() input: unknown,
   ) {
-    if (!botSockets.has(client.id) || !this.assignmentSockets.has(client.id))
-      return false;
-    const { value, error } = assignmentResultSchema.validate(input);
-    return error || !value
-      ? false
-      : this.assignmentDelivery.report(value.claimId, value.result);
+    return this.runHandler(false as const, async () => {
+      if (
+        !this.botSockets.has(client.id) ||
+        !this.assignmentSockets.has(client.id)
+      )
+        return false;
+      const { value, error } = assignmentResultSchema.validate(input);
+      return error || !value
+        ? false
+        : this.assignmentDelivery.report(value.claimId, value.result);
+    });
   }
 
   @SubscribeMessage('notifications/get-all-batch')
@@ -122,13 +169,15 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
     @MessageBody() data?: { userIds?: Array<string> },
   ): Promise<Array<NotificationDocument | Record<string, unknown>>> {
-    if (!botSockets.has(client.id)) {
-      return [];
-    }
+    return this.runHandler([], async () => {
+      if (!this.botSockets.has(client.id)) {
+        return [];
+      }
 
-    // The bot sends the user ids it has sessions for and gets back, per
-    // notification, which of them are eligible by current roles.
-    return this.notificationsService.getAllActiveForBot(data?.userIds);
+      // The bot sends the user ids it has sessions for and gets back, per
+      // notification, which of them are eligible by current roles.
+      return this.notificationsService.getAllActiveForBot(data?.userIds);
+    });
   }
 
   @SubscribeMessage('notifications/add-received')
@@ -137,16 +186,18 @@ export class WsGateway implements OnModuleInit, OnGatewayDisconnect {
     data: { notificationId: string; userId?: string },
     @ConnectedSocket() client: Socket,
   ): Promise<boolean> {
-    if (!botSockets.has(client.id)) {
-      return false;
-    }
+    return this.runHandler(false as const, async () => {
+      if (!this.botSockets.has(client.id)) {
+        return false;
+      }
 
-    const notificationId = data?.notificationId;
-    const userId = typeof data?.userId === 'string' ? data.userId : undefined;
+      const notificationId = data?.notificationId;
+      const userId = typeof data?.userId === 'string' ? data.userId : undefined;
 
-    // The audience is rechecked against current data in addReceived.
-    return userId
-      ? this.notificationsService.addReceived(notificationId, userId)
-      : false;
+      // The audience is rechecked against current data in addReceived.
+      return userId
+        ? this.notificationsService.addReceived(notificationId, userId)
+        : false;
+    });
   }
 }

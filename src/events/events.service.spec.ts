@@ -85,7 +85,8 @@ describe('EventsService', () => {
           options: unknown,
         ) => mockEventUpdate(filter._id, update.$set, options),
       ),
-      findByIdAndDelete: jest.fn(),
+      findOneAndDelete: jest.fn(),
+      exists: jest.fn().mockResolvedValue(null),
       countDocuments: jest.fn(),
       updateMany: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
     },
@@ -237,6 +238,7 @@ describe('EventsService', () => {
 
     expect(mockEventModel.updateMany).toHaveBeenCalledWith(
       {
+        registrationOperation: null,
         _id: mockEvent._id,
         status: {
           $in: ['active', 'planned', 'registration_open', 'ongoing'],
@@ -1493,7 +1495,11 @@ describe('EventsService', () => {
       await service.update(stored._id, { ...patch, expectedRevision: 4 });
 
       const [filter, update] = mockEventModel.findOneAndUpdate.mock.calls[0];
-      expect(filter).toEqual({ _id: stored._id, __v: 4 });
+      expect(filter).toEqual({
+        _id: stored._id,
+        __v: 4,
+        registrationOperation: null,
+      });
       expect(update).toMatchObject({ $inc: { __v: 1 } });
       if (zoom === undefined) {
         expect(update.$set).not.toHaveProperty('mediaZoom');
@@ -2023,7 +2029,7 @@ describe('EventsService', () => {
     await service.update(mockEvent._id, { title: 'Updated' });
 
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 7 },
+      { _id: mockEvent._id, __v: 7, registrationOperation: null },
       { $set: { title: 'Updated' }, $inc: { __v: 1 } },
       { new: true, runValidators: true },
     );
@@ -2048,7 +2054,7 @@ describe('EventsService', () => {
     });
 
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 5 },
+      { _id: mockEvent._id, __v: 5, registrationOperation: null },
       { $set: { title: 'Only title changed' }, $inc: { __v: 1 } },
       { new: true, runValidators: true },
     );
@@ -2081,7 +2087,7 @@ describe('EventsService', () => {
     });
 
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 5 },
+      { _id: mockEvent._id, __v: 5, registrationOperation: null },
       {
         $set: { capacity: 20 },
         $unset: { 'registration.maxParticipants': 1 },
@@ -2119,7 +2125,11 @@ describe('EventsService', () => {
     });
 
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: { $exists: false } },
+      {
+        _id: mockEvent._id,
+        __v: { $exists: false },
+        registrationOperation: null,
+      },
       {
         $set: { capacity: 20 },
         $unset: { 'registration.maxParticipants': 1 },
@@ -2212,7 +2222,7 @@ describe('EventsService', () => {
     ).resolves.toBeDefined();
 
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 4 },
+      { _id: mockEvent._id, __v: 4, registrationOperation: null },
       expect.objectContaining({
         $set: expect.objectContaining({ schedule: manualSchedule }),
         $inc: { __v: 1 },
@@ -2253,7 +2263,7 @@ describe('EventsService', () => {
       service.update(mockEvent._id, { title: 'Updated' }),
     ).resolves.toBeDefined();
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 7 },
+      { _id: mockEvent._id, __v: 7, registrationOperation: null },
       expect.objectContaining({
         $set: expect.objectContaining({ title: 'Updated' }),
         $inc: { __v: 1 },
@@ -2295,7 +2305,7 @@ describe('EventsService', () => {
       service.update(mockEvent._id, { title: 'Archived series' }),
     ).resolves.toBeDefined();
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 8 },
+      { _id: mockEvent._id, __v: 8, registrationOperation: null },
       expect.objectContaining({
         $set: expect.objectContaining({ title: 'Archived series' }),
         $inc: { __v: 1 },
@@ -2434,7 +2444,7 @@ describe('EventsService', () => {
       service.update(mockEvent._id, { status: 'planned' as never }),
     ).resolves.toBeDefined();
     expect(mockEventModel.findOneAndUpdate).toHaveBeenCalledWith(
-      { _id: mockEvent._id, __v: 1 },
+      { _id: mockEvent._id, __v: 1, registrationOperation: null },
       { $set: { status: 'active' }, $inc: { __v: 1 } },
       { new: true, runValidators: true },
     );

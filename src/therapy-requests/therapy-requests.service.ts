@@ -402,7 +402,10 @@ export class TherapyRequestsService {
     const applications = await records.db
       .collection('applications')
       .find(
-        { _id: { $in: pairs.map((r) => r.sourceApplicationId) } },
+        {
+          _id: { $in: pairs.map((r) => r.sourceApplicationId) },
+          intakePending: { $exists: false },
+        },
         {
           projection: {
             'handoff.requestId': 1,

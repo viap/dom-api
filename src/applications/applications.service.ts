@@ -1,17 +1,23 @@
+import { EventRegistrationService } from '@/events/event-registration.service';
 import {
   BadRequestException,
+  HttpException,
   ConflictException,
   OnApplicationBootstrap,
   OnApplicationShutdown,
+  BeforeApplicationShutdown,
   Injectable,
   Logger,
   NotFoundException,
+  ForbiddenException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 import {
   parsePaginationLimit,
   parsePaginationOffset,
@@ -68,15 +74,82 @@ import {
   ApplicationEditorOperation,
   ApplicationEditorOperationDocument,
 } from './schemas/application-editor-operation.schema';
+import {
+  PublicApplicationDto,
+  publicApplicationDto,
+} from '@/applications/dto/public-application.dto';
+import {
+  applicationCapabilities,
+  applicationError,
+  inboxApplication,
+  publishedApplication,
+  inboxVisible,
+  statusControl,
+  unownedApplication,
+} from '@/applications/application-inbox-policy';
+import { Role } from '@/roles/enums/roles.enum';
+import { quickStatusSchema } from '@/applications/schemas/joi.update-application.schema';
+import { ApplicationAdminDto } from '@/applications/dto/application-admin.dto';
+import { ApplicationLifecycleService } from '@/applications/application-lifecycle.service';
+import {
+  LifecycleCommand,
+  RestoreApplicationCommand,
+  PurgeApplicationCommand,
+  TrashedApplicationDetail,
+  TrashedApplication,
+} from '@/applications/dto/application-lifecycle.dto';
+import { UserContext } from '@/common/user-context/user-context.interface';
+import { initializeApplicationNotification } from '@/applications/application-delivery-lifecycle';
+import {
+  EditorWriteAttempt,
+  editorAttemptFilter,
+  editorOwnerStopped,
+  startEditorExecution,
+  terminalEditorError,
+} from '@/applications/application-write-attempt';
+
+export function applicationRecoveryQuery(
+  model: Model<ApplicationDocument>,
+  stage: 'confirmation' | 'reserved' | 'initialization',
+) {
+  const filters = {
+    confirmation: {
+      ...publishedApplication(),
+      activeSave: { $exists: true },
+      reservation: null,
+    },
+    reserved: {
+      'writeAttempt.phase': 'reserved',
+      'writeAttempt.uncertain': { $ne: true },
+      activeSave: null,
+      reservation: null,
+      registrationWrite: null,
+      intakePending: { $exists: false },
+    },
+    initialization: {
+      creationProtocolVersion: 1,
+      'initialNotification.state': 'pending',
+      intakePending: { $exists: false },
+    },
+  } as const;
+  return model.find(filters[stage]).sort({ _id: 1 }).lean();
+}
 
 @Injectable()
 export class ApplicationsService
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements
+    OnApplicationBootstrap,
+    OnApplicationShutdown,
+    BeforeApplicationShutdown
 {
+  private shutdownStarted = false;
   private readonly logger = new Logger(ApplicationsService.name);
   private readonly publicWebOrigin: string;
   private receiptTimer?: NodeJS.Timeout;
   private receiptSweep?: Promise<void>;
+  // Keep only failed owner tokens from the preceding sweep. A new owner or a
+  // successful read must not inherit an earlier transient failure.
+  private failedEditorReads?: Set<string>;
 
   constructor(
     @InjectModel(Application.name)
@@ -87,29 +160,38 @@ export class ApplicationsService
     private readonly notificationRoutesService: ApplicationNotificationRoutesService,
     private notificationsService: NotificationsService,
     private telegramContactService: TelegramContactService,
-    configService: ConfigService,
+    private readonly configService: ConfigService,
     private readonly messagingPolicy: ApplicationMessagingPolicyService,
     @InjectModel(ApplicationEditorOperation.name)
     private readonly operations: Model<ApplicationEditorOperationDocument>,
     private readonly handoffs: ApplicationHandoffService,
+    @Optional() private readonly lifecycle?: ApplicationLifecycleService,
+    private readonly registrations: EventRegistrationService = undefined,
   ) {
     this.publicWebOrigin = parsePublicWebUrl(
       configService.get<string>('PUBLIC_WEB_URL'),
     );
   }
 
-  onApplicationBootstrap() {
-    this.receiptTimer = setInterval(() => {
+  async onApplicationBootstrap() {
+    if (this.shutdownStarted) return;
+    const sweep = () => {
       if (this.receiptSweep) return;
       this.receiptSweep = this.reconcileReceipts()
-        .catch((error: Error) =>
-          this.logger.warn(`Application save recovery: ${error.name}`),
-        )
+        .catch(() => this.logger.warn('application_recovery_scan_failed'))
         .finally(() => {
           this.receiptSweep = undefined;
         });
-    }, 1000);
+      return this.receiptSweep;
+    };
+    this.receiptTimer = setInterval(sweep, 1000);
     this.receiptTimer.unref();
+    await sweep();
+  }
+
+  async beforeApplicationShutdown() {
+    this.shutdownStarted = true;
+    await this.onApplicationShutdown();
   }
 
   async onApplicationShutdown() {
@@ -118,12 +200,83 @@ export class ApplicationsService
   }
 
   private async reconcileReceipts() {
-    const rows = await this.applicationModel
-      .find({ activeSave: { $exists: true }, reservation: null })
-      .limit(100)
-      .lean()
-      .exec();
-    await Promise.all(rows.map((row) => this.confirmSave(row)));
+    const rows = applicationRecoveryQuery(
+      this.applicationModel,
+      'confirmation',
+    ).cursor({ batchSize: 100 });
+    try {
+      for await (const row of rows) {
+        try {
+          await this.confirmSave(row);
+        } catch {
+          this.logger.warn('application_recovery_confirmation_failed');
+        }
+      }
+    } finally {
+      await rows.close();
+    }
+    const reserved = applicationRecoveryQuery(
+      this.applicationModel,
+      'reserved',
+    ).cursor({ batchSize: 100 });
+    const failedReads = new Set<string>();
+    try {
+      for await (const row of reserved) {
+        const attempt = row.writeAttempt as EditorWriteAttempt;
+        if (!editorOwnerStopped(attempt)) continue;
+        try {
+          if (attempt.cleanup) {
+            await this.finishWriteAttempt(
+              String(row._id),
+              attempt,
+              attempt.cleanup === 'reject'
+                ? { code: attempt.rejection, status: attempt.rejectionStatus }
+                : undefined,
+            );
+            continue;
+          }
+          await this.saveApplication(
+            String(row._id),
+            row.writeAttempt.command as UpdateApplicationDto,
+            row.writeAttempt.actorId,
+            attempt,
+          );
+        } catch (error) {
+          // Once claimed, the owner token changes and this old token can no
+          // longer match. A transient read gets one retry on the next sweep.
+          if (!(error instanceof HttpException))
+            failedReads.add(attempt.owner.token);
+          this.logger.warn('application_recovery_editor_failed');
+        }
+      }
+      this.failedEditorReads = failedReads;
+    } finally {
+      await reserved.close();
+    }
+    const pending = applicationRecoveryQuery(
+      this.applicationModel,
+      'initialization',
+    ).cursor({ batchSize: 100 });
+    try {
+      for await (const row of pending) {
+        try {
+          await initializeApplicationNotification(
+            this.applicationModel.db.db,
+            row._id,
+            this.notificationsService,
+            this.notificationRoutesService,
+            typeof row.initialNotification?.targetTitle === 'string'
+              ? row.initialNotification.targetTitle
+              : null,
+            this.publicWebOrigin,
+          );
+        } catch {
+          this.logger.warn('application_recovery_notification_failed');
+        }
+      }
+    } finally {
+      await pending.close();
+    }
   }
 
   async coordinatorCandidates() {
@@ -145,7 +298,10 @@ export class ApplicationsService
 
   async coordinatorLabels() {
     const assigned = await this.applicationModel
-      .distinct('assignedTo', { assignedTo: { $ne: null } })
+      .distinct('assignedTo', {
+        ...inboxApplication(),
+        assignedTo: { $ne: null },
+      })
       .exec();
     const ids = assigned.map(String);
     const users = await this.usersService.getByRolesOrIds([], ids);
@@ -157,7 +313,7 @@ export class ApplicationsService
 
   async create(
     createApplicationDto: CreateApplicationDto,
-  ): Promise<ApplicationDocument> {
+  ): Promise<PublicApplicationDto> {
     if (
       createApplicationDto.schemaVersion === 3 &&
       createApplicationDto.applicant.preferredContact.type ===
@@ -173,7 +329,7 @@ export class ApplicationsService
 
   async createFromPublicWeb(
     dto: CreatePublicApplicationDto,
-  ): Promise<ApplicationDocument> {
+  ): Promise<PublicApplicationDto> {
     const { application } = dto;
 
     if (
@@ -234,7 +390,7 @@ export class ApplicationsService
 
   private async createResolved(
     createApplicationDto: CreateApplicationDto,
-  ): Promise<ApplicationDocument> {
+  ): Promise<PublicApplicationDto> {
     const context = await this.contextResolver.resolve({
       domainId: createApplicationDto.domainId,
       formType: createApplicationDto.formType,
@@ -250,18 +406,31 @@ export class ApplicationsService
         ? this.buildV3Applicant(createApplicationDto.applicant)
         : createApplicationDto.applicant;
 
-    const application = new this.applicationModel({
+    const input = {
       ...createApplicationDto,
       applicant,
       domainId: context.domainId,
       ...(context.source ? { source: context.source } : {}),
-    });
-    const savedApplication = await application.save();
+      creationProtocolVersion: 1,
+      initialNotification: {
+        state: 'pending',
+        targetTitle: context.targetTitle,
+      },
+    };
+    const savedApplication = await this.registrations.publish(
+      input,
+      createApplicationDto.formType === ApplicationFormType.EventRegistration
+        ? context.source?.entityId
+        : undefined,
+    );
+    const response = publicApplicationDto(
+      savedApplication.toObject({ flattenMaps: true }),
+    );
     await this.createApplicationNotification(
       savedApplication,
       context.targetTitle,
     );
-    return savedApplication;
+    return response;
   }
 
   private buildV3Applicant(applicant: {
@@ -320,6 +489,26 @@ export class ApplicationsService
     application: ApplicationDocument,
     targetTitle: string | null,
   ): Promise<void> {
+    if (this.applicationModel.db?.db) {
+      try {
+        await initializeApplicationNotification(
+          this.applicationModel.db.db,
+          application._id,
+          this.notificationsService,
+          this.notificationRoutesService,
+          targetTitle,
+          this.publicWebOrigin,
+        );
+      } catch (error) {
+        this.logNotificationFailure(
+          String(application._id),
+          'initialize',
+          error,
+          'error',
+        );
+      }
+      return;
+    }
     const applicationId = application._id.toString();
     let stage = 'audience';
 
@@ -417,7 +606,7 @@ export class ApplicationsService
     const safeParams = safeFindParams(queryParams);
     const limit = parsePaginationLimit(safeParams.limit);
     const offset = parsePaginationOffset(safeParams.offset);
-    const query: Record<string, unknown> = {};
+    const query: Record<string, unknown> = { ...inboxApplication() };
 
     if (safeParams.domainId && typeof safeParams.domainId === 'string') {
       await this.domainsService.getActiveById(safeParams.domainId);
@@ -513,7 +702,7 @@ export class ApplicationsService
 
     const rows = await this.applicationModel
       .find(query)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip(offset)
       .limit(limit)
       .lean()
@@ -523,7 +712,7 @@ export class ApplicationsService
 
   countInbox(): Promise<number> {
     return this.applicationModel
-      .countDocuments({ status: ApplicationStatus.New })
+      .countDocuments({ ...inboxApplication(), status: ApplicationStatus.New })
       .exec();
   }
 
@@ -534,29 +723,43 @@ export class ApplicationsService
     }
 
     const application = await this.applicationModel
-      .findById(validId)
+      .findOne({ _id: validId, ...inboxApplication() })
       .lean()
       .exec();
     if (!application) {
-      throw new NotFoundException('Application not found');
+      applicationError(404, 'application_not_found');
     }
 
     return (await this.adminProjection([application]))[0];
   }
 
   async handoffSummary(id: string) {
+    const row = await this.findOne(id);
     return {
-      handoffSummary: this.handoffs.summarize(
-        await this.handoffs.findApplication(id),
-      ),
+      handoffSummary: row.handoffSummary,
+      statusControl: row.statusControl,
     };
+  }
+
+  capabilities(roles: Role[]) {
+    return applicationCapabilities(roles, (name) =>
+      this.configService.get(name),
+    );
+  }
+
+  private statusControl(row: Application & { _id?: unknown }) {
+    return statusControl(
+      row,
+      this.configService.get('APPLICATION_QUICK_STATUS_ENABLED') === 'true',
+      this.configService.get('JWT_SECRET'),
+    );
   }
 
   private async adminProjection(
     rows: Array<
       Application & { _id: unknown; createdAt: Date; updatedAt: Date }
     >,
-  ) {
+  ): Promise<ApplicationAdminDto[]> {
     const ids = new Set<string>();
     for (const row of rows) {
       if (row.assignedTo) ids.add(String(row.assignedTo));
@@ -623,11 +826,219 @@ export class ApplicationsService
         },
         handoffSummary: this.handoffs.summarize(row),
         assignmentsEnabled: this.handoffs.enabled,
+        statusControl: this.statusControl(row),
+        ...(row.registrationCancelledAt
+          ? { registrationCancelledAt: row.registrationCancelledAt }
+          : {}),
       };
     });
   }
 
+  private assertTrashAdmin(actor: UserContext) {
+    if (!actor?.roles.includes(Role.Admin)) throw new ForbiddenException();
+  }
+
+  async findTrash(
+    actor: UserContext,
+    limit?: unknown,
+    offset?: unknown,
+  ): Promise<TrashedApplication[]> {
+    this.assertTrashAdmin(actor);
+    const rows = await this.applicationModel
+      .find({
+        trash: { $ne: null },
+        intakePending: { $exists: false },
+      })
+      .sort({ 'trash.at': -1, _id: -1 })
+      .skip(parsePaginationOffset(offset))
+      .limit(parsePaginationLimit(limit))
+      .lean()
+      .exec();
+    return this.trashProjection(rows);
+  }
+
+  async findTrashed(
+    id: string,
+    actor: UserContext,
+  ): Promise<TrashedApplicationDetail> {
+    this.assertTrashAdmin(actor);
+    const valid = validateObjectId(id);
+    if (!valid) applicationError(404, 'application_not_found');
+    const row = await this.applicationModel
+      .findOne({
+        _id: valid,
+        trash: { $ne: null },
+        intakePending: { $exists: false },
+      })
+      .lean()
+      .exec();
+    if (!row) applicationError(404, 'application_not_found');
+    const [card] = await this.trashProjection([row]);
+    return {
+      ...card,
+      visibilityHistory: (row.visibilityHistory ?? []).flatMap((entry) =>
+        ['trash', 'restore', 'reply_restore'].includes(String(entry.action)) &&
+        entry.at
+          ? [
+              {
+                action: entry.action as 'trash' | 'restore' | 'reply_restore',
+                at: new Date(entry.at as string),
+                by:
+                  typeof entry.by === 'string' && entry.by.trim()
+                    ? entry.by
+                    : 'Администратор',
+              },
+            ]
+          : [],
+      ),
+    };
+  }
+
+  private async trashProjection(
+    rows: Array<
+      Application & { _id: unknown; createdAt: Date; updatedAt: Date }
+    >,
+  ): Promise<TrashedApplication[]> {
+    const ids = [
+      ...new Set(
+        rows.map((row) => validateObjectId(row.trash?.actorId)).filter(Boolean),
+      ),
+    ];
+    const users = ids.length
+      ? await this.usersService.getByRolesOrIds([], ids)
+      : [];
+    const names = new Map(users.map((user) => [String(user._id), user.name]));
+    const cards = await this.adminProjection(rows);
+    return cards.map((card, i) => ({
+      ...card,
+      trash: {
+        at: rows[i].trash.at,
+        by: names.get(rows[i].trash.actorId) || 'Администратор',
+      },
+    }));
+  }
+
+  removalPreview(id: string, actor: UserContext) {
+    return this.lifecycle.preview(id, actor);
+  }
+  lifecycleCommand(
+    id: string,
+    action: 'trash' | 'restore' | 'purge',
+    command:
+      | LifecycleCommand
+      | RestoreApplicationCommand
+      | PurgeApplicationCommand,
+    actor: UserContext,
+  ) {
+    return this.lifecycle.command(id, action, command, actor);
+  }
+
   async update(id: string, command: UpdateApplicationDto, actorId?: string) {
+    if (command.mode !== undefined || command.expectedVersion !== undefined) {
+      if (quickStatusSchema.validate(command).error)
+        applicationError(400, 'application_command_invalid');
+    }
+    return this.saveApplication(id, command, actorId);
+  }
+  private async saveApplication(
+    id: string,
+    command: UpdateApplicationDto,
+    actorId?: string,
+    recoveredAttempt?: EditorWriteAttempt,
+  ) {
+    id = validateObjectId(id)?.toLowerCase() ?? id;
+    const execution: ReturnType<typeof startEditorExecution> & {
+      attempt?: EditorWriteAttempt;
+    } = startEditorExecution();
+    try {
+      const result = await this.executeSave(
+        id,
+        command,
+        actorId,
+        recoveredAttempt,
+        execution,
+      );
+      if (execution.attempt)
+        await this.finishWriteAttempt(id, execution.attempt);
+      return result;
+    } catch (error) {
+      // A recovery read can fail before takeover. Its stopped owner's snapshot
+      // still identifies the fence; the CAS must not touch a newer owner.
+      const failedAttempt = execution.attempt ?? recoveredAttempt;
+      if (failedAttempt) {
+        if (!execution.attempt) {
+          // Before takeover the stopped owner's reservation is still intact.
+          // Never park a retryable busy response or a single failed read.
+          const retry =
+            error instanceof HttpException
+              ? (error.getResponse() as { retryable?: boolean }).retryable
+              : !this.failedEditorReads?.has(failedAttempt.owner.token);
+          if (retry) throw error;
+        }
+        try {
+          // Unclassified failures (including database and validation errors)
+          // do not prove that prior writes failed. Stop blind retries.
+          if (!execution.attempt || !(error instanceof HttpException)) {
+            await this.markWriteAttemptUncertain(id, failedAttempt);
+          } else {
+            const code =
+              execution.attempt.rejection ?? terminalEditorError(error);
+            await this.finishWriteAttempt(
+              id,
+              execution.attempt,
+              code
+                ? {
+                    code,
+                    status:
+                      execution.attempt.rejectionStatus ?? error.getStatus(),
+                  }
+                : undefined,
+            );
+          }
+        } catch {
+          this.logger.warn('application_editor_outcome_pending');
+          // A failed uncertainty marker leaves the reservation guarded. Retry
+          // once without hiding the original command error.
+          try {
+            await this.markWriteAttemptUncertain(id, failedAttempt);
+          } catch {
+            this.logger.warn('application_editor_outcome_pending');
+          }
+        }
+      }
+      throw error;
+    } finally {
+      execution.finish();
+    }
+  }
+
+  private async markWriteAttemptUncertain(
+    id: string,
+    attempt: EditorWriteAttempt,
+  ) {
+    await this.applicationModel
+      .updateOne(
+        {
+          _id: id,
+          ...editorAttemptFilter(attempt),
+          // A concurrent decision supersedes the stale recovery failure.
+          'writeAttempt.cleanup': { $exists: false },
+        },
+        { $set: { 'writeAttempt.uncertain': true } },
+        { timestamps: false },
+      )
+      .exec();
+  }
+
+  private async executeSave(
+    id: string,
+    command: UpdateApplicationDto,
+    actorId: string | undefined,
+    recoveredAttempt: EditorWriteAttempt | undefined,
+    execution: ReturnType<typeof startEditorExecution> & {
+      attempt?: EditorWriteAttempt;
+    },
+  ) {
     const validId = validateObjectId(id)?.toLowerCase();
     if (!validId) throw new NotFoundException('Invalid application ID format');
     if (
@@ -639,29 +1050,172 @@ export class ApplicationsService
     ) {
       throw new UnauthorizedException();
     }
+    const quick = command.mode === 'quick_status';
+    // The actor's key is global across applications; changing the target is a conflict.
     const key = command.operationId
-      ? commandDigest([validId, actorId, command.operationId])
+      ? commandDigest([actorId, command.operationId])
       : undefined;
-    const fingerprint = key ? commandDigest(command) : undefined;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const receipt = key
-        ? await this.operations.findOne({ _id: key }).lean().exec()
-        : null;
-      if (
-        receipt?.fingerprint !== undefined &&
-        receipt.fingerprint !== fingerprint
-      ) {
-        throw new ConflictException({
-          code: 'operation_reused',
-          message: 'Save operation already has different edits',
-        });
-      }
-      if (receipt?.result) return receipt.result;
+    const fingerprint = commandDigest({ applicationId: validId, command });
+    const attemptKey = key ?? recoveredAttempt?.key ?? randomUUID();
+    let generation: number | undefined;
+    let registrationBusy = false;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      registrationBusy = false;
       const current = await this.applicationModel
         .findById(validId)
         .lean()
         .exec();
-      if (!current) throw new NotFoundException('Application not found');
+      // An owner may have finished after the cursor read its reservation.
+      // Leave a newly recorded outcome for the cleanup-only sweep path.
+      if (recoveredAttempt && !execution.attempt) {
+        const latest = current?.writeAttempt as EditorWriteAttempt | undefined;
+        if (
+          !latest ||
+          latest.key !== recoveredAttempt.key ||
+          latest.generation !== recoveredAttempt.generation ||
+          latest.owner?.token !== recoveredAttempt.owner?.token ||
+          latest.cleanup ||
+          latest.uncertain
+        )
+          return;
+      }
+      if (
+        !current ||
+        !inboxVisible(current) ||
+        current.intakePending !== undefined
+      )
+        applicationError(404, 'application_not_found');
+      generation ??= current.visibilityRevision ?? 0;
+      if (generation !== (current.visibilityRevision ?? 0))
+        applicationError(409, 'application_version_conflict');
+      const receipt = key
+        ? await this.operations.findOne({ _id: key }).lean().exec()
+        : null;
+      // Preserve receipts issued before this protocol.
+      if (key && !receipt) {
+        const old = await this.operations
+          .findOne({
+            _id: commandDigest([validId, actorId, command.operationId]),
+          })
+          .lean()
+          .exec();
+        if (old) {
+          if (old.fingerprint !== commandDigest(command))
+            applicationError(409, 'application_operation_conflict');
+          if (old.result) return old.result;
+        }
+      }
+      if (
+        receipt &&
+        (receipt.fingerprint !== fingerprint ||
+          receipt.applicationId !== validId ||
+          receipt.action !== (quick ? 'quick_status' : 'editor'))
+      )
+        applicationError(409, 'application_operation_conflict');
+      if (current.writeAttempt?.key === attemptKey) {
+        const previous = current.writeAttempt as EditorWriteAttempt;
+        if (previous.fingerprint !== fingerprint)
+          applicationError(409, 'application_operation_conflict');
+        if (previous.cleanup) {
+          if (receipt?.result) return receipt.result;
+          if (receipt?.errorCode || previous.rejection)
+            applicationError(
+              receipt?.errorStatus ?? previous.rejectionStatus ?? 409,
+              receipt?.errorCode ?? previous.rejection,
+              false,
+            );
+          applicationError(409, 'application_busy');
+        }
+        if (
+          execution.attempt &&
+          (previous.owner?.token !== execution.owner.token ||
+            previous.generation !== execution.attempt.generation)
+        )
+          applicationError(409, 'application_busy');
+        if (previous.owner?.token !== execution.owner.token) {
+          if (!editorOwnerStopped(previous)) {
+            if (receipt?.result) return receipt.result;
+            if (attempt === 24) applicationError(409, 'application_busy');
+            await pause(20);
+            continue;
+          }
+          if (
+            current.registrationWrite ||
+            current.activeSave ||
+            current.reservation
+          ) {
+            if (receipt?.result) return receipt.result;
+            applicationError(409, 'application_busy');
+          }
+          const claimed = await this.applicationModel
+            .updateOne(
+              {
+                _id: validId,
+                ...editorAttemptFilter(previous),
+                'writeAttempt.cleanup': { $exists: false },
+                'writeAttempt.uncertain': { $ne: true },
+                activeSave: null,
+                reservation: null,
+                registrationWrite: null,
+              },
+              { $set: { 'writeAttempt.owner': execution.owner } },
+              { timestamps: false },
+            )
+            .exec();
+          if (!claimed.matchedCount) {
+            // The fence can change between the read and takeover CAS. Never
+            // exhaust this retry as a terminal rejection of admitted work.
+            registrationBusy = true;
+            await pause(20);
+            continue;
+          }
+          current.writeAttempt = { ...previous, owner: execution.owner };
+        }
+        execution.attempt = current.writeAttempt as EditorWriteAttempt;
+      }
+      if (receipt?.result) return receipt.result;
+      if (receipt?.errorCode) {
+        if (execution.attempt) {
+          await this.finishWriteAttempt(validId, execution.attempt);
+          execution.attempt = undefined;
+        }
+        applicationError(receipt.errorStatus ?? 409, receipt.errorCode, false);
+      }
+      if (
+        execution.attempt &&
+        (current.writeAttempt?.key !== execution.attempt.key ||
+          current.writeAttempt.owner?.token !== execution.owner.token)
+      )
+        applicationError(409, 'application_busy');
+      if (execution.attempt?.rejection)
+        applicationError(
+          execution.attempt.rejectionStatus ?? 409,
+          execution.attempt.rejection,
+          false,
+        );
+      if (
+        current.lifecycleOperation ||
+        current.replyOperation ||
+        current.deliveryOperation
+      )
+        applicationError(409, 'application_busy');
+      if (current.writeAttempt && current.writeAttempt.key !== attemptKey) {
+        if (quick) applicationError(409, 'application_busy');
+        registrationBusy = true;
+        await pause(20);
+        continue;
+      }
+      if (
+        current.writeAttempt?.generation !== undefined &&
+        current.writeAttempt.generation !== generation
+      ) {
+        applicationError(409, 'application_version_conflict');
+      }
+      if (
+        current.writeAttempt?.fingerprint != null &&
+        current.writeAttempt.fingerprint !== fingerprint
+      )
+        applicationError(409, 'application_operation_conflict');
       if (current.activeSave === key && key) {
         const completed = current.reservation
           ? await this.handoffs.finish(current)
@@ -677,6 +1231,20 @@ export class ApplicationsService
       if (current.activeSave) {
         await this.confirmSave(current);
         continue;
+      }
+
+      const admitted = current.writeAttempt?.key === attemptKey;
+      if (
+        quick &&
+        !admitted &&
+        this.configService.get('APPLICATION_QUICK_STATUS_ENABLED') !== 'true'
+      )
+        applicationError(403, 'application_feature_disabled');
+      if (
+        quick &&
+        command.expectedVersion !== this.statusControl(current).version
+      ) {
+        applicationError(409, 'application_version_conflict');
       }
 
       const coordinatorChanged =
@@ -724,11 +1292,70 @@ export class ApplicationsService
         operation,
         new Date(),
       );
+      const snapshot = this.saveSnapshot(current);
+      const eventWrite =
+        current.formType === ApplicationFormType.EventRegistration ||
+        effective.formType === ApplicationFormType.EventRegistration;
+      if (!admitted) {
+        if (recoveredAttempt) return;
+        const reserveFilter = {
+          _id: validId,
+          ...inboxApplication(),
+          ...unownedApplication(),
+          ...snapshot,
+        };
+        const reserveUpdate = {
+          $set: {
+            writeAttempt: {
+              key: attemptKey,
+              actorId,
+              action: quick ? 'quick_status' : 'editor',
+              fingerprint,
+              generation,
+              phase: 'reserved',
+              startedAt: new Date(),
+              owner: execution.owner,
+              command,
+            },
+          },
+        };
+        // Remember ownership before awaiting: a lost acknowledgement may hide
+        // a successful reservation. Cleanup still requires its exact CAS.
+        execution.attempt = reserveUpdate.$set
+          .writeAttempt as EditorWriteAttempt;
+        const reserved = eventWrite
+          ? await this.registrations.edit(
+              current as any,
+              effective,
+              reserveFilter,
+              reserveUpdate,
+              true,
+            )
+          : await this.applicationModel
+              .updateOne(reserveFilter, reserveUpdate, { timestamps: false })
+              .exec();
+        if (
+          !reserved ||
+          (!eventWrite &&
+            !('modifiedCount' in reserved && reserved.modifiedCount))
+        ) {
+          execution.attempt = undefined;
+          continue;
+        }
+      }
       if (key) {
         const saved = await this.operations
           .findOneAndUpdate(
             { _id: key },
-            { $setOnInsert: { fingerprint } },
+            {
+              $setOnInsert: {
+                fingerprint,
+                applicationId: validId,
+                actorId,
+                operationId: command.operationId,
+                action: quick ? 'quick_status' : 'editor',
+              },
+            },
             { upsert: true, new: true },
           )
           .lean()
@@ -737,12 +1364,15 @@ export class ApplicationsService
             if (error.code === 11000) return null;
             throw error;
           });
-        if (!saved || saved.result) continue;
+        if (!saved || saved.result) {
+          await this.finishWriteAttempt(validId, execution.attempt);
+          execution.attempt = undefined;
+          continue;
+        }
         if (saved.fingerprint !== fingerprint) {
-          throw new ConflictException({
-            code: 'operation_reused',
-            message: 'Save operation already has different edits',
-          });
+          await this.finishWriteAttempt(validId, execution.attempt);
+          execution.attempt = undefined;
+          applicationError(409, 'application_operation_conflict');
         }
       }
       const now = new Date(Date.now());
@@ -763,44 +1393,258 @@ export class ApplicationsService
         });
       }
       if (key) edit.$set.activeSave = key;
-      const application = await this.applicationModel
-        .findOneAndUpdate(
-          {
-            _id: validId,
-            editRevision: current.editRevision ?? null,
-            activeSave: null,
-            reservation: null,
-          },
-          {
-            ...edit,
-            $inc: { editRevision: 1 },
-            ...(note !== undefined
-              ? {
-                  $push: {
-                    notes: {
-                      text: note,
-                      authorId: new Types.ObjectId(actorId),
-                      createdAt: now.toISOString(),
-                    },
-                  },
-                }
-              : {}),
-          },
-          { new: true },
-        )
-        .lean()
-        .exec();
-      if (!application) continue;
+      const writeFilter = {
+        _id: validId,
+        ...snapshot,
+        ...inboxApplication(),
+        ...editorAttemptFilter(execution.attempt),
+        activeSave: null,
+        reservation: null,
+        lifecycleOperation: null,
+        replyOperation: null,
+        deliveryOperation: null,
+      };
+      const writeUpdate = {
+        ...edit,
+        $unset: {
+          ...edit.$unset,
+          writeAttempt: 1,
+        },
+        $inc: { editRevision: 1 },
+        ...(note !== undefined
+          ? {
+              $push: {
+                notes: {
+                  text: note,
+                  authorId: new Types.ObjectId(actorId),
+                  createdAt: now.toISOString(),
+                },
+              },
+            }
+          : {}),
+      };
+      registrationBusy = false;
+      const application = eventWrite
+        ? await this.registrations
+            .edit(current as any, effective, writeFilter, writeUpdate)
+            .catch(async (error) => {
+              if (
+                error instanceof HttpException &&
+                error.getStatus() === 409 &&
+                (error.getResponse() as { code?: string }).code ===
+                  'application_busy'
+              ) {
+                registrationBusy = true;
+                await pause(25);
+                return null;
+              }
+              throw error;
+            })
+        : await this.applicationModel
+            .findOneAndUpdate(writeFilter, writeUpdate, {
+              new: true,
+            })
+            .lean()
+            .exec();
+      if (!application) {
+        // Keep our reservation while re-reading legacy facts. Strict status
+        // rejects the changed version and publishes its failure before release.
+        continue;
+      }
       const completed = application.reservation
         ? await this.handoffs.finish(application)
         : application;
       if (key) return this.confirmSave(completed);
       return (await this.adminProjection([completed]))[0];
     }
+    if (registrationBusy) applicationError(409, 'application_busy');
     throw new ConflictException({
       code: 'application_changed',
       message: 'The application changed while saving',
     });
+  }
+
+  private saveSnapshot(row: Application) {
+    return {
+      editRevision: row.editRevision ?? null,
+      // $ifNull не даёт Mongoose вывести тип пути и преобразовать BSON-снимок.
+      // $literal сохраняет порядок полей, строки ObjectId и значения с «$».
+      $expr: {
+        $and: [
+          'editRevision',
+          'visibilityRevision',
+          'replyRevision',
+          'status',
+          'coordinatorRevision',
+          'coordinatorNotice',
+          'assignedTo',
+          'handoff',
+          'trash',
+          'registrationCancelledAt',
+          'source',
+          'payload',
+          'applicant',
+          'notes',
+          'domainId',
+          'schemaVersion',
+          'clarifiedContact',
+          'clarifiedTelegramUsername',
+          'telegramUsernameOverride',
+        ].map((field) => ({
+          $eq: [
+            { $ifNull: [`$${field}`, null] },
+            { $literal: row[field] ?? null },
+          ],
+        })),
+      },
+    };
+  }
+
+  private async finishWriteAttempt(
+    id: string,
+    attempt: EditorWriteAttempt,
+    rejection?: { code: string; status: number },
+  ) {
+    if (!attempt?.owner?.token) return;
+    try {
+      if (rejection)
+        await this.rejectWriteAttempt(
+          id,
+          attempt,
+          rejection.code,
+          rejection.status,
+        );
+      else await this.releaseWriteAttempt(id, attempt);
+    } catch {
+      // Preserve the known response. A durable cleanup instruction belongs to
+      // this key and generation and is never replayed as an editor command.
+      this.logger.warn('application_editor_cleanup_pending');
+      const defer = (uncertain: boolean) =>
+        this.applicationModel
+          .updateOne(
+            {
+              _id: id,
+              ...editorAttemptFilter(attempt),
+              'writeAttempt.uncertain': { $ne: true },
+            },
+            {
+              $set: {
+                'writeAttempt.cleanup': rejection ? 'reject' : 'release',
+                ...(rejection
+                  ? {
+                      'writeAttempt.rejection': rejection.code,
+                      'writeAttempt.rejectionStatus': rejection.status,
+                    }
+                  : {}),
+                ...(uncertain ? { 'writeAttempt.uncertain': true } : {}),
+              },
+            },
+            { timestamps: false },
+          )
+          .exec();
+      try {
+        // The next failure exhausts this reservation's cleanup budget.
+        await defer(!!attempt.cleanup);
+      } catch {
+        // Even after operator resume, only cleanup may run. Preserve the
+        // decision together with uncertainty if the first marker write failed.
+        this.logger.warn('application_editor_outcome_pending');
+        try {
+          await defer(true);
+        } catch {
+          this.logger.warn('application_editor_outcome_pending');
+        }
+      }
+    }
+  }
+
+  private async releaseWriteAttempt(id: string, attempt: EditorWriteAttempt) {
+    if (!attempt?.owner?.token) return;
+    await this.applicationModel
+      .updateOne(
+        {
+          _id: id,
+          ...editorAttemptFilter(attempt),
+          activeSave: null,
+          reservation: null,
+          registrationWrite: null,
+          'writeAttempt.uncertain': { $ne: true },
+        },
+        { $unset: { writeAttempt: 1 } },
+        { timestamps: false },
+      )
+      .exec();
+  }
+
+  private async rejectWriteAttempt(
+    id: string,
+    attempt: EditorWriteAttempt,
+    code: string,
+    status: number,
+  ) {
+    // Record the terminal decision on the parent first, so interruption while
+    // publishing the receipt cannot turn rejection into a fresh application.
+    const rejected = await this.applicationModel
+      .updateOne(
+        {
+          _id: id,
+          ...editorAttemptFilter(attempt),
+          activeSave: null,
+          reservation: null,
+          registrationWrite: null,
+          'writeAttempt.uncertain': { $ne: true },
+        },
+        {
+          $set: {
+            'writeAttempt.rejection': attempt.rejection ?? code,
+            'writeAttempt.rejectionStatus': attempt.rejectionStatus ?? status,
+          },
+        },
+        { timestamps: false },
+      )
+      .exec();
+    if (!rejected.matchedCount) return;
+    if (attempt.command.operationId) {
+      const receipt = await this.operations
+        .findOneAndUpdate(
+          { _id: attempt.key },
+          {
+            $setOnInsert: {
+              applicationId: id,
+              actorId: attempt.actorId,
+              operationId: attempt.command.operationId,
+              action: attempt.action,
+              fingerprint: attempt.fingerprint,
+            },
+          },
+          { upsert: true, new: true },
+        )
+        .lean()
+        .exec();
+      if (
+        receipt.applicationId === id &&
+        receipt.fingerprint === attempt.fingerprint
+      ) {
+        await this.operations
+          .updateOne(
+            {
+              _id: attempt.key,
+              applicationId: id,
+              fingerprint: attempt.fingerprint,
+              result: null,
+              errorCode: null,
+            },
+            {
+              $set: {
+                errorCode: attempt.rejection ?? code,
+                errorStatus: attempt.rejectionStatus ?? status,
+              },
+            },
+          )
+          .exec();
+      }
+    }
+    await this.releaseWriteAttempt(id, attempt);
   }
 
   private async confirmSave(
@@ -811,8 +1655,26 @@ export class ApplicationsService
     },
   ) {
     const key = application.activeSave;
-    const [result] = await this.adminProjection([application]);
-    if (!key) return result;
+    const [card] = await this.adminProjection([
+      key
+        ? {
+            ...application,
+            activeSave: undefined,
+            editRevision: (application.editRevision ?? 0) + 1,
+          }
+        : application,
+    ]);
+    if (!key) return card;
+    const operation = await this.operations.findOne({ _id: key }).lean().exec();
+    const result =
+      operation?.action === 'quick_status'
+        ? {
+            operationId: operation.operationId,
+            applicationId: String(application._id),
+            action: 'quick_status',
+            state: 'completed',
+          }
+        : card;
     const saved = await this.operations
       .findOneAndUpdate(
         { _id: key, result: null },

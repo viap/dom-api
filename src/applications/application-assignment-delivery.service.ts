@@ -1,13 +1,25 @@
 import {
   Injectable,
   Logger,
+  BeforeApplicationShutdown,
   OnApplicationBootstrap,
   OnApplicationShutdown,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { randomUUID } from 'node:crypto';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
+import { validateObjectId } from '@/common/utils/mongo-sanitizer';
+import {
+  inboxApplication,
+  unownedApplication,
+  publishedApplication,
+} from '@/applications/application-inbox-policy';
+import {
+  runDeliveryOperation,
+  recoverDeliveryOperations,
+  isolateDeliveryRecovery,
+} from '@/applications/application-delivery-operation';
 import { Role } from '@/roles/enums/roles.enum';
 import {
   UsersService,
@@ -61,14 +73,24 @@ function currentNotice(application: Application, duty: NoticePart) {
 
 @Injectable()
 export class ApplicationAssignmentDeliveryService
-  implements OnApplicationBootstrap, OnApplicationShutdown
+  implements
+    OnApplicationBootstrap,
+    BeforeApplicationShutdown,
+    OnApplicationShutdown
 {
+  private shutdownStarted = false;
   private readonly publicWebOrigin: string;
   private readonly logger = new Logger(
     ApplicationAssignmentDeliveryService.name,
   );
   private expiryTimer?: NodeJS.Timeout;
   private expirySweep?: Promise<void>;
+  private stopping = false;
+  private clock = () => new Date();
+
+  setClock(clock: () => Date) {
+    this.clock = clock;
+  }
 
   constructor(
     @InjectModel(Application.name)
@@ -82,10 +104,19 @@ export class ApplicationAssignmentDeliveryService
     this.publicWebOrigin = config.get<string>('PUBLIC_WEB_URL');
   }
 
-  onApplicationBootstrap() {
+  async onApplicationBootstrap() {
+    if (this.shutdownStarted) return;
+    this.stopping = false;
+    this.expirySweep = isolateDeliveryRecovery(
+      'assignment_expiry_startup',
+      () => this.expire(this.clock()),
+    );
+    await this.expirySweep;
+    this.expirySweep = undefined;
+    if (this.stopping) return;
     this.expiryTimer = setInterval(() => {
       if (this.expirySweep) return;
-      this.expirySweep = this.expire(new Date())
+      this.expirySweep = this.expire(this.clock())
         .catch((error: Error) =>
           this.logger.warn(`Application assignment expiry: ${error.name}`),
         )
@@ -96,7 +127,13 @@ export class ApplicationAssignmentDeliveryService
     this.expiryTimer.unref();
   }
 
+  beforeApplicationShutdown() {
+    this.shutdownStarted = true;
+    return this.onApplicationShutdown();
+  }
+
   async onApplicationShutdown() {
+    this.stopping = true;
     clearInterval(this.expiryTimer);
     await this.expirySweep;
   }
@@ -171,8 +208,9 @@ export class ApplicationAssignmentDeliveryService
     }));
   }
 
-  async due(sessions: Session[], now = new Date()): Promise<Candidate[]> {
+  async due(sessions: Session[], now = this.clock()): Promise<Candidate[]> {
     await this.expire(now);
+    if (!this.handoffs.enabled) return [];
     if (!sessions.length) return [];
     const directory = await this.users.getByRolesOrIds(
       [],
@@ -208,59 +246,153 @@ export class ApplicationAssignmentDeliveryService
           }
         : { assignedTo: { $in: coordinatorIds } }),
     });
-    const applications = await this.applications
-      .find({
-        reservation: null,
-        activeSave: null,
-        $or: duties.map(query),
-      })
-      .sort({ _id: 1 })
-      .limit(100)
-      .lean()
-      .exec();
-    return applications.flatMap((application) => {
-      const recipients = new Set([
-        String(application.assignedTo ?? ''),
-        application.handoff?.recipientId,
-      ]);
-      return [...recipients].flatMap((userId) => {
-        const user = users.get(userId);
-        return user
-          ? this.groups(application, user, now).map(({ key }) => ({
-              applicationId: String(application._id),
-              userId,
-              telegramId: user.telegramId,
-              key,
-            }))
-          : [];
+    // Заблокированные поколения не занимают место в выдаче и не оставляют
+    // последующие заявки за пределами первой сотни.
+    let after: Types.ObjectId | undefined;
+    for (;;) {
+      const applications = await this.applications
+        .find({
+          ...(after ? { _id: { $gt: after } } : {}),
+          ...inboxApplication(),
+          ...unownedApplication(),
+          replyOperation: null,
+          deliveryOperation: null,
+          $or: duties.map(query),
+        })
+        .sort({ _id: 1 })
+        .limit(100)
+        .lean()
+        .exec();
+      const candidates = applications.flatMap((application) => {
+        const recipients = new Set([
+          String(application.assignedTo ?? ''),
+          application.handoff?.recipientId,
+        ]);
+        return [...recipients].flatMap((userId) => {
+          const user = users.get(userId);
+          return user
+            ? this.groups(application, user, now).map(({ key, parts }) => ({
+                parts,
+                applicationId: String(application._id),
+                userId,
+                telegramId: user.telegramId,
+                key,
+              }))
+            : [];
+        });
       });
-    });
+      const pending = candidates.length
+        ? await this.deliveries
+            .find({
+              applicationId: {
+                $in: [...new Set(candidates.map((item) => item.applicationId))],
+              },
+              reconciliation: null,
+              $or: [{ result: null }, { 'result.outcome': 'unknown' }],
+            })
+            .select('applicationId parts')
+            .lean()
+            .exec()
+        : [];
+      const unresolved = new Set(
+        pending.flatMap((row) =>
+          row.parts.map((part) => this.partKey(row.applicationId, part)),
+        ),
+      );
+      const available: Candidate[] = [];
+      for (const { parts, ...candidate } of candidates) {
+        if (
+          !parts.some((part) =>
+            unresolved.has(this.partKey(candidate.applicationId, part)),
+          )
+        )
+          available.push(candidate);
+      }
+      if (available.length || applications.length < 100) return available;
+      after = applications[applications.length - 1]._id;
+    }
+  }
+
+  private partKey(
+    applicationId: string,
+    part: Pick<Parts[number], 'duty' | 'revision'>,
+  ) {
+    return [applicationId, part.duty, part.revision].join(':');
+  }
+
+  private async hasUnresolvedParts(applicationId: string, parts: Parts) {
+    return !!(await this.deliveries
+      .findOne({
+        applicationId,
+        reconciliation: null,
+        $or: [{ result: null }, { 'result.outcome': 'unknown' }],
+        $and: [
+          {
+            $or: parts.map(({ duty, revision }) => ({
+              parts: { $elemMatch: { duty, revision } },
+            })),
+          },
+        ],
+      })
+      .select('_id')
+      .lean()
+      .exec());
   }
 
   async claim(
     applicationId: string,
     key: string,
     session: Session,
-    now = new Date(),
+    now = this.clock(),
   ) {
-    const application = await this.handoffs.findApplication(applicationId);
-    if (application.reservation || application.activeSave) return null;
+    if (!this.handoffs.enabled) return null;
+    const validId = validateObjectId(applicationId);
+    if (!validId) return null;
+    const application = await this.applications
+      .findOne({
+        _id: validId,
+        ...inboxApplication(),
+        ...unownedApplication(),
+        replyOperation: null,
+        deliveryOperation: null,
+      })
+      .lean()
+      .exec();
+    if (!application) return null;
     const [user] = await this.users.getByRolesOrIds([], [session.userId]);
     if (!user?.telegramId || user.telegramId !== session.telegramId)
       return null;
     const group = this.groups(application, user, now).find(
       (entry) => entry.key === key,
     );
-    if (!group) return null;
-    const psychologist = group.parts.find(({ duty }) => duty === 'psychologist');
+    if (!group || (await this.hasUnresolvedParts(validId, group.parts)))
+      return null;
+    const psychologist = group.parts.find(
+      ({ duty }) => duty === 'psychologist',
+    );
     if (psychologist) {
       const current = await this.handoffs.eligiblePsychologist(
         application.handoff.psychologistId,
       );
       if (current?.recipientId !== session.userId) {
-        await this.handoffs.changeApplication(application, {
-          'handoff.notice': { ...application.handoff.notice, state: 'failed' },
-        });
+        await this.applications
+          .updateOne(
+            {
+              _id: application._id,
+              ...inboxApplication(),
+              ...unownedApplication(),
+              replyOperation: null,
+              deliveryOperation: null,
+              'handoff.revision': application.handoff.revision,
+              'handoff.notice': application.handoff.notice,
+            },
+            {
+              $set: {
+                'handoff.notice.state': 'failed',
+              },
+            },
+          )
+          .exec();
         return null;
       }
     }
@@ -276,35 +408,61 @@ export class ApplicationAssignmentDeliveryService
         : undefined;
     const claimId = randomUUID();
     const expiresAt = new Date(now.getTime() + leaseMs);
-    await this.deliveries.create({
-      _id: claimId,
-      applicationId,
-      userId: session.userId,
-      telegramId: session.telegramId,
-      parts: parts.map(({ duty, revision }) => ({ duty, revision })),
-      expiresAt,
-    });
-    const claimed = await this.handoffs.changeApplication(
-      application,
-      Object.fromEntries(
-        parts.map(({ duty, notice }) => [
-          paths[duty],
-          {
-            ...notice,
-            state: 'claimed',
-            claimId,
-            expiresAt,
-          },
-        ]),
-      ),
+    const expected: Record<string, unknown> = {
+      coordinatorRevision: application.coordinatorRevision ?? {
+        $in: [null, 0],
+      },
+      'handoff.revision': application.handoff?.revision ?? null,
+      visibilityRevision: application.visibilityRevision ?? { $in: [null, 0] },
+    };
+    for (const { duty, notice } of parts) expected[paths[duty]] = notice;
+    const admitted = await runDeliveryOperation(
+      this.applications.db.db,
+      new Types.ObjectId(validId),
+      'assignment_claim',
+      { claimId },
+      async (operation) => {
+        // Повторная проверка под защитой закрывает гонку двух выдач.
+        // Неизвестный исход блокирует только ту же обязанность и поколение.
+        if (await this.hasUnresolvedParts(validId, parts)) return false;
+        await this.deliveries.create({
+          _id: claimId,
+          applicationId: validId,
+          userId: session.userId,
+          telegramId: session.telegramId,
+          parts: parts.map(({ duty, revision }) => ({ duty, revision })),
+          expiresAt,
+        });
+        const patch = Object.fromEntries(
+          parts.map(({ duty, notice }) => [
+            paths[duty],
+            {
+              ...notice,
+              state: 'claimed',
+              claimId,
+              expiresAt,
+            },
+          ]),
+        );
+        const changed = await this.applications.db
+          .collection('applications')
+          .updateOne(
+            {
+              _id: application._id,
+              'deliveryOperation.key': operation.key,
+            },
+            { $set: patch },
+          );
+        if (!changed.matchedCount)
+          throw new Error('assignment_claim_owner_lost');
+        await this.deliveries
+          .updateOne({ _id: claimId }, { $set: { grantedAt: now } })
+          .exec();
+        return true;
+      },
+      { expected },
     );
-    if (!claimed) {
-      await this.deliveries.deleteOne({ _id: claimId }).exec();
-      return null;
-    }
-    await this.deliveries
-      .updateOne({ _id: claimId }, { $set: { grantedAt: now } })
-      .exec();
+    if (!admitted?.value) return null;
     return {
       claimId,
       telegramId: session.telegramId,
@@ -324,7 +482,7 @@ export class ApplicationAssignmentDeliveryService
     };
   }
 
-  async report(claimId: string, result: DeliveryResult, now = new Date()) {
+  async report(claimId: string, result: DeliveryResult, now = this.clock()) {
     const delivery =
       (await this.deliveries
         .findOneAndUpdate(
@@ -338,7 +496,7 @@ export class ApplicationAssignmentDeliveryService
                 : []),
             ],
           },
-          { $set: { result } },
+          { $set: { result }, $unset: { reportAppliedAt: '' } },
           { new: true },
         )
         .lean()
@@ -348,16 +506,43 @@ export class ApplicationAssignmentDeliveryService
         .lean()
         .exec());
     if (!delivery) return false;
-    return this.applyReport(delivery, now);
+    return this.finishReport(delivery, now);
+  }
+
+  private async finishReport(
+    delivery: ApplicationAssignmentDelivery,
+    now: Date,
+  ) {
+    const applied = await this.applyReport(delivery, now);
+    if (applied)
+      await this.deliveries
+        .updateOne(
+          { _id: delivery._id, result: delivery.result },
+          {
+            $set: { reportAppliedAt: now },
+          },
+        )
+        .exec();
+    return applied;
   }
 
   private async applyReport(
     delivery: ApplicationAssignmentDelivery,
     now: Date,
   ) {
-    const application = await this.handoffs.findApplication(
-      delivery.applicationId,
-    );
+    const validId = validateObjectId(delivery.applicationId);
+    if (!validId) return false;
+    const application = await this.applications
+      .findOne({ _id: validId, ...publishedApplication() })
+      .lean()
+      .exec();
+    if (!application) return true;
+    const original = await this.deliveries
+      .findOne({ _id: delivery._id })
+      .select('+reconciliation')
+      .lean()
+      .exec();
+    if (application.trash || original?.reconciliation) return true;
     const patch = Object.fromEntries(
       delivery.parts.flatMap(({ duty }) => {
         const notice = currentNotice(application, duty);
@@ -390,47 +575,98 @@ export class ApplicationAssignmentDeliveryService
         ];
       }),
     );
-    return (
-      !Object.keys(patch).length ||
-      !!(await this.handoffs.changeApplication(application, patch))
-    );
+    if (!Object.keys(patch).length) return true;
+    const expected: Record<string, unknown> = {};
+    for (const { duty } of delivery.parts) {
+      if (Object.prototype.hasOwnProperty.call(patch, paths[duty]))
+        expected[paths[duty]] = currentNotice(application, duty);
+    }
+    const changed = await this.applications
+      .updateOne(
+        {
+          _id: application._id,
+          ...inboxApplication(),
+          ...unownedApplication(),
+          replyOperation: null,
+          deliveryOperation: null,
+          ...expected,
+        },
+        { $set: patch },
+      )
+      .exec();
+    return changed.matchedCount > 0;
   }
 
   async expire(now: Date) {
-    const applications = await this.applications
-      .find({
-        reservation: null,
-        activeSave: null,
-        $or: duties.map((duty) => ({
-          [`${paths[duty]}.state`]: 'claimed',
-          [`${paths[duty]}.expiresAt`]: { $lte: now },
-        })),
-      })
-      .limit(100)
-      .lean()
-      .exec();
-    await Promise.all(
-      applications.map(async (application) => {
-        const expired = duties.flatMap((duty) => {
-          const notice = currentNotice(application, duty);
-          return notice?.state === 'claimed' && notice.expiresAt <= now
-            ? [{ duty, notice }]
-            : [];
-        });
-        for (const { duty, notice } of expired) {
-          const delivery = await this.deliveries
-            .findOne({ _id: notice.claimId })
-            .lean()
-            .exec();
-          if (delivery?.result) {
-            await this.applyReport(delivery, now);
-          } else {
-            await this.handoffs.changeApplication(application, {
-              [paths[duty]]: { ...notice, state: 'unknown' },
-            });
-          }
-        }
-      }),
+    const db = this.applications.db.db;
+    await recoverDeliveryOperations(
+      db,
+      ['assignment_claim'],
+      async (row, operation) => {
+        const claimId = operation.command.claimId;
+        const delivery = await this.deliveries
+          .findOne({ _id: claimId })
+          .lean()
+          .exec();
+        if (operation.uncertain && !delivery) return false;
+        if (!delivery) return;
+        // A lost claim response never permits automatic reissue. Preserve the
+        // original claim and resolve its history as unknown.
+        await this.deliveries
+          .updateOne(
+            { _id: claimId, result: null },
+            {
+              $set: {
+                grantedAt: delivery.grantedAt ?? now,
+                result: { outcome: 'unknown' },
+              },
+            },
+          )
+          .exec();
+        for (const { duty } of delivery.parts)
+          await db.collection('applications').updateOne(
+            {
+              _id: row._id,
+              'deliveryOperation.key': operation.key,
+              [`${paths[duty]}.claimId`]: claimId,
+            },
+            { $set: { [`${paths[duty]}.state`]: 'unknown' } },
+          );
+      },
     );
+    const expired = this.deliveries
+      .find({
+        grantedAt: { $exists: true },
+        result: null,
+        $or: [{ expiresAt: { $lte: now } }, { expiresAt: null }],
+      })
+      .lean()
+      .cursor({ batchSize: 100 });
+    try {
+      for await (const row of expired)
+        await isolateDeliveryRecovery('assignment_expiry_row', () =>
+          this.deliveries
+            .updateOne(
+              { _id: row._id, result: null, expiresAt: row.expiresAt ?? null },
+              { $set: { result: { outcome: 'unknown' } } },
+            )
+            .exec(),
+        );
+    } finally {
+      await expired.close();
+    }
+    const results = this.deliveries
+      .find({ result: { $ne: null }, reportAppliedAt: null })
+      .sort({ updatedAt: 1 })
+      .lean()
+      .cursor({ batchSize: 100 });
+    try {
+      for await (const row of results)
+        await isolateDeliveryRecovery('assignment_report_row', () =>
+          this.finishReport(row, now),
+        );
+    } finally {
+      await results.close();
+    }
   }
 }
