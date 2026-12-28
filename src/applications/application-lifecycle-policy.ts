@@ -38,6 +38,7 @@ export function lifecycleVersion(
       JSON.stringify({
         status: statusVersion(row, secret),
         creation: row.creationProtocolVersion,
+        purgePristine: row.purgePristine,
         notification: row.initialNotification,
         history: row.visibilityHistory,
         receipts: row.lifecycleReceipts,
@@ -84,11 +85,9 @@ export function lifecycleRetained(
 export function lifecycleActions(
   row: Application,
   facts: LifecycleFacts,
-  flags: { trashWrite: boolean; restoreRegistration: boolean; purge?: boolean },
   ownKey?: string,
 ): RemovalAction[] {
   const common: string[] = [];
-  if (!flags.trashWrite) common.push('feature_disabled');
   if (row.writeAttempt) common.push('write_attempt_present');
   const eventOwner = facts.registration.eventFacts?.registrationOperation;
   if (eventOwner && eventOwner.key !== ownKey) common.push('operation_pending');
@@ -131,7 +130,6 @@ export function lifecycleActions(
       return [keep];
     const reasons = [
       ...common,
-      ...(!flags.restoreRegistration ? ['feature_disabled'] : []),
       ...(!facts.registration.canRestore ? ['registration_unavailable'] : []),
     ];
     return [
@@ -166,7 +164,6 @@ export function lifecycleActions(
       count: facts.deliveries.serviceIssues,
     });
   const purge = [...common, ...purgeBlockers(row)];
-  if (!flags.purge) purge.push('feature_disabled');
   if (facts.registration.registration) purge.push('event_registration');
   if (facts.dependencies) purge.push('dependency_present');
   const copies = facts.deliveries.creationCopies;
@@ -206,7 +203,8 @@ export function purgeBlockers(row: Application) {
   const init = row.initialNotification;
   const recipients = (init?.audience as { recipients?: unknown } | null)
     ?.recipients;
-  if (row.creationProtocolVersion !== 1) reasons.push('history_unverifiable');
+  if (row.creationProtocolVersion !== 1 || row.purgePristine !== true)
+    reasons.push('history_unverifiable');
   if (
     !['created', 'failed', 'unavailable'].includes(String(init?.state)) ||
     (init?.state === 'created' &&

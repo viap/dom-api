@@ -1015,8 +1015,6 @@ export class ApplicationMessagesService
       return !!prior;
     };
     if (await findReceipt()) return receipt();
-    if (this.configService.get<string>('APPLICATION_TRASH_ENABLED') !== 'true')
-      applicationError(403, 'application_feature_disabled');
     const result = await runDeliveryOperation(
       db,
       id,

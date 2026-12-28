@@ -42,14 +42,8 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
     handoffs = f.module.get(ApplicationHandoffService);
     actor = { id: f.actors.admin.id, name: 'Synthetic admin', admin: true };
   }, 30000);
-  beforeEach(() => {
-    process.env.APPLICATION_QUICK_STATUS_ENABLED = 'true';
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
-  });
   afterAll(async () => {
     await f?.close();
-    delete process.env.APPLICATION_QUICK_STATUS_ENABLED;
-    delete process.env.APPLICATION_TRASH_ENABLED;
   });
   const read = async (id: string) =>
     (
@@ -437,7 +431,6 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
     },
   );
   it('INT-01 trash revokes awaiting handoff, keeps notes and status, resumes after first dependency write', async () => {
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
     const lifecycle = f.module.get(ApplicationLifecycleService);
     await lifecycle.onApplicationShutdown();
     const id = await seed(true);
@@ -483,7 +476,6 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
   });
 
   it('INT-01 acceptance wins before trash admission: stale command cannot revoke therapy or discard notes', async () => {
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
     const id = await seed(true);
     const before = await raw(id);
     const stale = await lifecycleCommand(f, id, 'trash');
@@ -526,16 +518,13 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
     ).resolves.toBeTruthy();
   });
 
-  it('receipt precedes current version and flag, but never current access; key cannot target a different application', async () => {
+  it('receipt precedes current version, but never current access; key cannot target a different application', async () => {
     const id = await seed();
     const action = quick(await read(id));
     const first = (await patch(id, action).expect(200)).body;
-    process.env.APPLICATION_QUICK_STATUS_ENABLED = 'false';
     expect((await patch(id, action).expect(200)).body).toEqual(first);
     const changed = quick(await read(id), 'new');
-    expect((await patch(id, changed).expect(403)).body.code).toBe(
-      'application_feature_disabled',
-    );
+    await patch(id, changed).expect(200);
     expect(
       (await patch(id, { ...action, status: 'rejected' }).expect(409)).body
         .code,
@@ -553,7 +542,6 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
     );
     await patch(id, action).expect(404);
     await patch(id, { status: 'new' }).expect(404);
-    process.env.APPLICATION_QUICK_STATUS_ENABLED = 'true';
   });
   it.each([false, true])(
     'R34 CAS race preserves concurrent edits for legacy and rejects quick=%s without closing',
@@ -647,9 +635,8 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
     ]);
   });
   it.each(['before_receipt', 'after_receipt', 'generation_changed'])(
-    'recovers %s with the same key after disabling new commands; receipt always has applicationId',
+    'recovers %s with the same key without feature configuration; receipt always has applicationId',
     async (boundary) => {
-      process.env.APPLICATION_QUICK_STATUS_ENABLED = 'true';
       const id = (
         await f.http().post('/applications').send(intake(f)).expect(201)
       ).body._id;
@@ -701,7 +688,6 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
             { _id: new Types.ObjectId(id) },
             { $inc: { visibilityRevision: 2 } },
           );
-      process.env.APPLICATION_QUICK_STATUS_ENABLED = 'false';
       await writer['reconcileReceipts']();
       if (boundary === 'generation_changed') {
         expect((await patch(id, action).expect(409)).body.code).toBe(
@@ -713,7 +699,6 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
           'completed',
         );
       expect((await raw(id)).writeAttempt).toBeUndefined();
-      process.env.APPLICATION_QUICK_STATUS_ENABLED = 'true';
     },
   );
   it('recovers a reserved keyless legacy edit without changing its generation or duplicating work', async () => {
@@ -1367,6 +1352,42 @@ describe('A7 inbox archive integration / A1 API-03/04', () => {
       expect((await raw(id)).status).toBe(action.status);
     },
   );
+
+  it('a failed keyless PATCH permanently revokes pristine evidence at reservation', async () => {
+    const id = await fresh();
+    const before = await read(id);
+    expect((await raw(id)).purgePristine).toBe(true);
+    expect(before).not.toHaveProperty('purgePristine');
+    const collection = f.connection.model(Application.name).collection;
+    const original = collection.findOneAndUpdate.bind(collection);
+    let reserved = false;
+    const busy = jest
+      .spyOn(collection, 'findOneAndUpdate')
+      .mockImplementation(async (...args: any[]) => {
+        if (String(args[0]._id) === id && args[1]?.$set?.status) {
+          const row = await raw(id);
+          expect(row.writeAttempt.action).toBe('editor');
+          expect(row.purgePristine).toBe(false);
+          reserved = true;
+          throw new ConflictException({ code: 'application_busy' });
+        }
+        return original(...(args as Parameters<typeof original>));
+      });
+    try {
+      await patch(id, { status: 'in_review' }).expect(409);
+    } finally {
+      busy.mockRestore();
+    }
+    expect(reserved).toBe(true);
+    expect((await raw(id)).purgePristine).toBe(false);
+    expect((await raw(id)).writeAttempt).toBeUndefined();
+    expect((await raw(id)).status).toBe(before.status);
+    expect((await read(id)).statusControl.version).toBe(
+      before.statusControl.version,
+    );
+    await patch(id, { status: 'in_review' }).expect(200);
+    expect((await raw(id)).purgePristine).toBe(false);
+  });
 
   it('REV-002 temporary busy keeps the quick-status key retryable', async () => {
     const id = await fresh();

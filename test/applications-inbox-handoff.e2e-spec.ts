@@ -19,7 +19,6 @@ describe('A3 TH-01 real handoff / therapy source lifecycle', () => {
     handoffs: ApplicationHandoffService,
     lifecycle: ApplicationLifecycleService;
   beforeAll(async () => {
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
     f = await inboxFixture();
     handoffs = f.module.get(ApplicationHandoffService);
     lifecycle = f.module.get(ApplicationLifecycleService);
@@ -31,7 +30,6 @@ describe('A3 TH-01 real handoff / therapy source lifecycle', () => {
   }, 30000);
   afterAll(async () => {
     await f?.close();
-    delete process.env.APPLICATION_TRASH_ENABLED;
   });
   it.each(['writeAttempt', 'deliveryOperation', 'registrationWrite'])(
     'TH-01 %s blocks linked changes and hides unavailable actions',

@@ -20,19 +20,9 @@ import { applyPendingApplicationReply } from '@/applications/application-message
 import { inspectApplicationRegistration } from '@/applications/application-registration';
 
 describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)', () => {
-  const savedFlags = Object.fromEntries(
-    [
-      'APPLICATION_TRASH_ENABLED',
-      'APPLICATION_PURGE_ENABLED',
-      'APPLICATION_REGISTRATION_RESTORE_ENABLED',
-    ].map((key) => [key, process.env[key]]),
-  );
   let f: InboxFixture;
   let lifecycle: ApplicationLifecycleService;
   beforeAll(async () => {
-    process.env.APPLICATION_TRASH_ENABLED = 'true';
-    process.env.APPLICATION_PURGE_ENABLED = 'false';
-    process.env.APPLICATION_REGISTRATION_RESTORE_ENABLED = 'false';
     f = await inboxFixture();
     lifecycle = f.module.get(ApplicationLifecycleService);
     await lifecycle.onApplicationShutdown();
@@ -40,14 +30,7 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
     await f.module.get(ApplicationMessagesService).onApplicationShutdown();
   }, 30000);
   afterAll(async () => {
-    try {
-      await f?.close();
-    } finally {
-      for (const [key, value] of Object.entries(savedFlags)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
+    await f?.close();
   });
   const get = (path: string, role = 'admin') =>
     f.http().get(path).auth(f.actors[role].token, { type: 'bearer' });
@@ -142,89 +125,75 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
   );
 
   it('disables quick status in both trash projections until restore', async () => {
-    const key = 'APPLICATION_QUICK_STATUS_ENABLED';
-    const saved = process.env[key];
-    process.env[key] = 'true';
-    try {
-      const id = await createInboxApplication(f);
-      await sendLifecycle(
-        f,
-        id,
-        'trash',
-        await lifecycleCommand(f, id, 'trash'),
-      ).expect(200);
-      const card = (await get('/applications/trash/' + id).expect(200)).body;
-      const list = (await get('/applications/trash').expect(200)).body;
-      for (const row of [card, list.find((item) => item._id === id)]) {
-        expect(row.statusControl.options).toHaveLength(5);
-        for (const option of row.statusControl.options) {
-          expect(option.allowed).toBe(false);
-          expect(option.reasons).toEqual(['application_trashed']);
-        }
+    const id = await createInboxApplication(f);
+    await sendLifecycle(
+      f,
+      id,
+      'trash',
+      await lifecycleCommand(f, id, 'trash'),
+    ).expect(200);
+    const card = (await get('/applications/trash/' + id).expect(200)).body;
+    const list = (await get('/applications/trash').expect(200)).body;
+    for (const row of [card, list.find((item) => item._id === id)]) {
+      expect(row.statusControl.options).toHaveLength(5);
+      for (const option of row.statusControl.options) {
+        expect(option.allowed).toBe(false);
+        expect(option.reasons).toEqual(['application_trashed']);
       }
-      await sendLifecycle(
-        f,
-        id,
-        'restore',
-        await lifecycleCommand(f, id, 'restore'),
-      ).expect(200);
-      const visible = (await get('/applications/' + id).expect(200)).body;
-      for (const option of visible.statusControl.options) {
-        expect(option.allowed).toBe(true);
-        expect(option.reasons).toEqual([]);
-      }
-    } finally {
-      if (saved === undefined) delete process.env[key];
-      else process.env[key] = saved;
+    }
+    await sendLifecycle(
+      f,
+      id,
+      'restore',
+      await lifecycleCommand(f, id, 'restore'),
+    ).expect(200);
+    const visible = (await get('/applications/' + id).expect(200)).body;
+    for (const option of visible.statusControl.options) {
+      expect(option.allowed).toBe(true);
+      expect(option.reasons).toEqual([]);
     }
   });
 
-  it('checks real roles before flags and receipts; ordinary hidden PATCH remains 404', async () => {
+  it('checks real roles before receipts; ordinary hidden PATCH remains 404', async () => {
     const id = await createInboxApplication(f);
     const cmd = await lifecycleCommand(f, id, 'trash');
     await sendLifecycle(f, id, 'trash', cmd).expect(200);
-    process.env.APPLICATION_TRASH_ENABLED = 'false';
+
+    await sendLifecycle(f, id, 'trash', cmd).expect(200);
+    for (const role of ['editor', 'user']) {
+      for (const path of [
+        '/applications/trash',
+        `/applications/trash/${id}`,
+        `/applications/${id}/removal-preview`,
+        `/applications/trash/${id}/messages`,
+      ])
+        await get(path, role).expect(403);
+      for (const action of ['trash', 'restore', 'purge'])
+        await sendLifecycle(f, id, action, cmd, role).expect(403);
+    }
+    await f
+      .http()
+      .patch('/applications/' + id)
+      .auth(f.actors.admin.token, { type: 'bearer' })
+      .send({ status: 'new' })
+      .expect(404);
+    const next = await lifecycleCommand(f, id, 'restore');
+    await sendLifecycle(f, id, 'restore', next).expect(200);
+    await f.peer
+      .collection('users')
+      .updateOne(
+        { _id: new Types.ObjectId(f.actors.admin.id) },
+        { $set: { roles: ['editor'] } },
+      );
     try {
-      await sendLifecycle(f, id, 'trash', cmd).expect(200);
-      for (const role of ['editor', 'user']) {
-        for (const path of [
-          '/applications/trash',
-          `/applications/trash/${id}`,
-          `/applications/${id}/removal-preview`,
-          `/applications/trash/${id}/messages`,
-        ])
-          await get(path, role).expect(403);
-        for (const action of ['trash', 'restore', 'purge'])
-          await sendLifecycle(f, id, action, cmd, role).expect(403);
-      }
-      await f
-        .http()
-        .patch('/applications/' + id)
-        .auth(f.actors.admin.token, { type: 'bearer' })
-        .send({ status: 'new' })
-        .expect(404);
-      const next = await lifecycleCommand(f, id, 'restore');
-      expect(
-        (await sendLifecycle(f, id, 'restore', next).expect(403)).body.code,
-      ).toBe('application_feature_disabled');
+      await sendLifecycle(f, id, 'trash', cmd).expect(403);
+    } finally {
       await f.peer
         .collection('users')
         .updateOne(
           { _id: new Types.ObjectId(f.actors.admin.id) },
-          { $set: { roles: ['editor'] } },
+          { $set: { roles: ['admin'] } },
         );
-      try {
-        await sendLifecycle(f, id, 'trash', cmd).expect(403);
-      } finally {
-        await f.peer
-          .collection('users')
-          .updateOne(
-            { _id: new Types.ObjectId(f.actors.admin.id) },
-            { $set: { roles: ['admin'] } },
-          );
-      }
-    } finally {
-      process.env.APPLICATION_TRASH_ENABLED = 'true';
     }
   });
 
@@ -328,9 +297,57 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
     );
     const cmd = await lifecycleCommand(f, id, 'purge');
     expect(
-      (await sendLifecycle(f, id, 'purge', cmd).expect(403)).body.code,
-    ).toBe('application_feature_disabled');
+      (await sendLifecycle(f, id, 'purge', cmd).expect(409)).body.code,
+    ).toBe('application_removal_forbidden');
     expect(await applicationRow(f, id)).not.toBeNull();
+  });
+
+  it('keeps Admin purge capability while an unavailable journal blocks pristine removal', async () => {
+    const id = await createInboxApplication(f);
+    expect(
+      (await get('/applications/capabilities').expect(200)).body.purge,
+    ).toBe(true);
+    expect((await applicationRow(f, id)).purgePristine).toBe(true);
+    expect(
+      (await removalPreview(f, id)).actions.find((a) => a.action === 'purge'),
+    ).toMatchObject({
+      allowed: false,
+      reasons: expect.arrayContaining(['journal_unavailable']),
+    });
+    expect(
+      (
+        await sendLifecycle(
+          f,
+          id,
+          'purge',
+          await lifecycleCommand(f, id, 'purge'),
+        ).expect(503)
+      ).body.code,
+    ).toBe('application_journal_unavailable');
+    expect((await applicationRow(f, id)).lifecycleOperation).toBeUndefined();
+  });
+
+  it('does not infer pristine evidence for an otherwise untouched legacy row', async () => {
+    const id = await createInboxApplication(f);
+    await f.peer
+      .collection('applications')
+      .updateOne(
+        { _id: new Types.ObjectId(id) },
+        { $unset: { purgePristine: '' } },
+      );
+    expect(
+      (await removalPreview(f, id)).actions.find((a) => a.action === 'purge'),
+    ).toMatchObject({
+      allowed: false,
+      reasons: expect.arrayContaining(['history_unverifiable']),
+    });
+    await f
+      .http()
+      .patch('/applications/' + id)
+      .auth(f.actors.admin.token, { type: 'bearer' })
+      .send({ status: 'in_review' })
+      .expect(200);
+    expect((await applicationRow(f, id)).purgePristine).toBe(false);
   });
 
   it('event registration with source removed still blocks purge and cancels participation atomically', async () => {
@@ -352,10 +369,6 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
     expect(cancelled).toBeInstanceOf(Date);
     const preview = await removalPreview(f, id);
     expect(preview.actions[0].retained).toContain('registration_cancelled');
-    const restore = await lifecycleCommand(f, id, 'restore', 'restore');
-    expect(
-      (await sendLifecycle(f, id, 'restore', restore).expect(403)).body.code,
-    ).toBe('application_feature_disabled');
     await sendLifecycle(
       f,
       id,
@@ -367,7 +380,7 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
     );
   });
 
-  it('returns 202 after admitted failure, startup recovery completes under disabled flag exactly once', async () => {
+  it('returns 202 after admitted failure, startup recovery completes exactly once', async () => {
     const id = await createInboxApplication(f);
     const cmd = await lifecycleCommand(f, id, 'trash');
     const handoffs = f.module.get(ApplicationHandoffService);
@@ -384,8 +397,6 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
     } finally {
       fail.mockRestore();
     }
-    const savedTrashFlag = process.env.APPLICATION_TRASH_ENABLED;
-    process.env.APPLICATION_TRASH_ENABLED = 'false';
     const restarted = new ApplicationLifecycleService(
       f.connection.model<ApplicationDocument>(Application.name),
       handoffs,
@@ -397,13 +408,7 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
       expect((await applicationRow(f, id)).lifecycleOperation).toBeUndefined();
       await sendLifecycle(f, id, 'trash', cmd).expect(200);
     } finally {
-      try {
-        await restarted.onApplicationShutdown();
-      } finally {
-        if (savedTrashFlag === undefined)
-          delete process.env.APPLICATION_TRASH_ENABLED;
-        else process.env.APPLICATION_TRASH_ENABLED = savedTrashFlag;
-      }
+      await restarted.onApplicationShutdown();
     }
   });
 
@@ -532,21 +537,15 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
         fail.mockRestore();
       }
       expect(cut).toBe(true);
-      process.env.APPLICATION_TRASH_ENABLED = 'false';
-      try {
-        await lifecycle.recover();
-        await sendLifecycle(f, id, 'trash', cmd).expect(200);
-        const row = await applicationRow(f, id);
-        expect(row.visibilityHistory).toHaveLength(1);
-        expect(
-          row.lifecycleReceipts.filter(
-            (r) => r.operationId === cmd.operationId,
-          ),
-        ).toHaveLength(1);
-        expect(row.lifecycleOperation).toBeUndefined();
-      } finally {
-        process.env.APPLICATION_TRASH_ENABLED = 'true';
-      }
+
+      await lifecycle.recover();
+      await sendLifecycle(f, id, 'trash', cmd).expect(200);
+      const row = await applicationRow(f, id);
+      expect(row.visibilityHistory).toHaveLength(1);
+      expect(
+        row.lifecycleReceipts.filter((r) => r.operationId === cmd.operationId),
+      ).toHaveLength(1);
+      expect(row.lifecycleOperation).toBeUndefined();
     },
   );
 
@@ -646,9 +645,6 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
   });
 
   it('REV-047: HTTP registration restore takes the last place once and preserves visibility-only cancellation', async () => {
-    const config = f.module.get(ConfigService);
-    const flag = 'APPLICATION_REGISTRATION_RESTORE_ENABLED';
-    const saved = config.get(flag);
     // Use a separate event so earlier lifecycle cases cannot occupy its place.
     const eventId = new Types.ObjectId();
     const event = await f.peer.collection('events').findOne({ _id: f.eventId });
@@ -659,127 +655,107 @@ describe('A2 lifecycle HTTP / API-01/02 / DEL-02/03/04 (positive purge excluded)
       capacity: 1,
     });
     const scoped = { ...f, eventId };
-    try {
-      const ids: string[] = [];
-      for (let i = 0; i < 2; i++) {
-        const id = await createInboxApplication(scoped, 'event_registration');
-        await sendLifecycle(
-          f,
-          id,
-          'trash',
-          await lifecycleCommand(f, id, 'trash'),
-        ).expect(200);
-        ids.push(id);
-      }
-      const [id, otherId] = ids;
-      const hidden = await applicationRow(f, id);
-      const otherHidden = await applicationRow(f, otherId);
-      const eventBefore = await f.peer
-        .collection('events')
-        .findOne({ _id: eventId });
-      const facts = () =>
-        inspectApplicationRegistration(f.peer.db, hidden as any);
-      expect(await facts()).toMatchObject({ canRestore: true, activeCount: 0 });
-      expect(
-        await f.peer.collection('events').findOne({ _id: eventId }),
-      ).toEqual(eventBefore);
 
-      config.set(flag, 'false');
-      expect(
-        (
-          await sendLifecycle(
-            f,
-            id,
-            'restore',
-            await lifecycleCommand(f, id, 'restore', 'restore'),
-          ).expect(403)
-        ).body.code,
-      ).toBe('application_feature_disabled');
-      expect(await applicationRow(f, id)).toEqual(hidden);
-      config.set(flag, 'true');
-      const command = await lifecycleCommand(f, id, 'restore', 'restore');
-      expect(command.confirmedEffects).toContainEqual({
-        code: 'restore_registration',
-      });
-      const receipt = (
-        await sendLifecycle(f, id, 'restore', command).expect(200)
-      ).body;
-      expect(receipt).toMatchObject({
-        state: 'completed',
-        action: 'restore',
-        operationId: command.operationId,
-      });
-      const restored = await applicationRow(f, id);
-      expect(restored.trash).toBeUndefined();
-      expect(restored.registrationCancelledAt).toBeUndefined();
-      expect(restored.lifecycleOperation).toBeUndefined();
-      expect(restored.registrationWrite).toBeUndefined();
-      expect(restored.status).toBe(hidden.status);
-      expect(restored.notes).toEqual(hidden.notes);
-      expect(restored.visibilityRevision).toBe(hidden.visibilityRevision + 1);
-      expect(restored.visibilityHistory.map((entry) => entry.action)).toEqual([
-        'trash',
-        'restore',
-      ]);
-      expect(await facts()).toMatchObject({
-        activeCount: 1,
-        canRestore: false,
-      });
-      const eventAfter = await f.peer
-        .collection('events')
-        .findOne({ _id: eventId });
-      expect(eventAfter.registrationOperation).toBeUndefined();
-      expect(eventAfter.registrationRevision).toBeGreaterThan(
-        eventBefore.registrationRevision,
-      );
-      expect(
-        (await sendLifecycle(f, id, 'restore', command).expect(200)).body,
-      ).toEqual(receipt);
-      expect(await applicationRow(f, id)).toEqual(restored);
-      expect(
-        await f.peer.collection('events').findOne({ _id: eventId }),
-      ).toEqual(eventAfter);
-
-      // The occupied place cannot turn a restore into a waitlist registration.
-      expect(
-        (
-          await sendLifecycle(
-            f,
-            otherId,
-            'restore',
-            await lifecycleCommand(f, otherId, 'restore', 'restore'),
-          ).expect(409)
-        ).body.code,
-      ).toBe('application_registration_unavailable');
-      expect(await applicationRow(f, otherId)).toEqual(otherHidden);
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const id = await createInboxApplication(scoped, 'event_registration');
       await sendLifecycle(
         f,
-        otherId,
-        'restore',
-        await lifecycleCommand(f, otherId, 'restore', 'keep_cancelled'),
+        id,
+        'trash',
+        await lifecycleCommand(f, id, 'trash'),
       ).expect(200);
-      const visible = await applicationRow(f, otherId);
-      expect(visible.trash).toBeUndefined();
-      expect(visible.registrationCancelledAt).toEqual(
-        otherHidden.registrationCancelledAt,
-      );
-      expect(visible.status).toBe(otherHidden.status);
-      expect(await facts()).toMatchObject({ activeCount: 1 });
-      expect(await applicationRow(f, id)).toEqual(restored);
-
-      // Inspecting an ended event must not rewrite its stored lifecycle status.
-      await f.peer
-        .collection('events')
-        .updateOne(
-          { _id: eventId },
-          { $set: { endAt: '2000-01-01T00:00:00Z' } },
-        );
-      expect((await facts()).availability).toBe('closed');
-      expect(
-        (await f.peer.collection('events').findOne({ _id: eventId })).status,
-      ).toBe(eventBefore.status);
-    } finally {
-      config.set(flag, saved);
+      ids.push(id);
     }
+    const [id, otherId] = ids;
+    const hidden = await applicationRow(f, id);
+    const otherHidden = await applicationRow(f, otherId);
+    const eventBefore = await f.peer
+      .collection('events')
+      .findOne({ _id: eventId });
+    const facts = () =>
+      inspectApplicationRegistration(f.peer.db, hidden as any);
+    expect(await facts()).toMatchObject({ canRestore: true, activeCount: 0 });
+    expect(await f.peer.collection('events').findOne({ _id: eventId })).toEqual(
+      eventBefore,
+    );
+
+    const command = await lifecycleCommand(f, id, 'restore', 'restore');
+    expect(command.confirmedEffects).toContainEqual({
+      code: 'restore_registration',
+    });
+    const receipt = (await sendLifecycle(f, id, 'restore', command).expect(200))
+      .body;
+    expect(receipt).toMatchObject({
+      state: 'completed',
+      action: 'restore',
+      operationId: command.operationId,
+    });
+    const restored = await applicationRow(f, id);
+    expect(restored.trash).toBeUndefined();
+    expect(restored.registrationCancelledAt).toBeUndefined();
+    expect(restored.lifecycleOperation).toBeUndefined();
+    expect(restored.registrationWrite).toBeUndefined();
+    expect(restored.status).toBe(hidden.status);
+    expect(restored.notes).toEqual(hidden.notes);
+    expect(restored.visibilityRevision).toBe(hidden.visibilityRevision + 1);
+    expect(restored.visibilityHistory.map((entry) => entry.action)).toEqual([
+      'trash',
+      'restore',
+    ]);
+    expect(await facts()).toMatchObject({
+      activeCount: 1,
+      canRestore: false,
+    });
+    const eventAfter = await f.peer
+      .collection('events')
+      .findOne({ _id: eventId });
+    expect(eventAfter.registrationOperation).toBeUndefined();
+    expect(eventAfter.registrationRevision).toBeGreaterThan(
+      eventBefore.registrationRevision,
+    );
+    expect(
+      (await sendLifecycle(f, id, 'restore', command).expect(200)).body,
+    ).toEqual(receipt);
+    expect(await applicationRow(f, id)).toEqual(restored);
+    expect(await f.peer.collection('events').findOne({ _id: eventId })).toEqual(
+      eventAfter,
+    );
+
+    // The occupied place cannot turn a restore into a waitlist registration.
+    expect(
+      (
+        await sendLifecycle(
+          f,
+          otherId,
+          'restore',
+          await lifecycleCommand(f, otherId, 'restore', 'restore'),
+        ).expect(409)
+      ).body.code,
+    ).toBe('application_registration_unavailable');
+    expect(await applicationRow(f, otherId)).toEqual(otherHidden);
+    await sendLifecycle(
+      f,
+      otherId,
+      'restore',
+      await lifecycleCommand(f, otherId, 'restore', 'keep_cancelled'),
+    ).expect(200);
+    const visible = await applicationRow(f, otherId);
+    expect(visible.trash).toBeUndefined();
+    expect(visible.registrationCancelledAt).toEqual(
+      otherHidden.registrationCancelledAt,
+    );
+    expect(visible.status).toBe(otherHidden.status);
+    expect(await facts()).toMatchObject({ activeCount: 1 });
+    expect(await applicationRow(f, id)).toEqual(restored);
+
+    // Inspecting an ended event must not rewrite its stored lifecycle status.
+    await f.peer
+      .collection('events')
+      .updateOne({ _id: eventId }, { $set: { endAt: '2000-01-01T00:00:00Z' } });
+    expect((await facts()).availability).toBe('closed');
+    expect(
+      (await f.peer.collection('events').findOne({ _id: eventId })).status,
+    ).toBe(eventBefore.status);
   });
 });

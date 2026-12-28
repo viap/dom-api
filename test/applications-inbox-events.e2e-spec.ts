@@ -1,7 +1,6 @@
 import mongoose, { Connection, Types, createConnection } from 'mongoose';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { ConfigService } from '@nestjs/config';
 import { EventRegistrationService } from '@/events/event-registration.service';
 import {
   mongoConnectionInput,
@@ -662,18 +661,9 @@ describe('A5 stage 4: isolated connection and actual TCP failures', () => {
 });
 
 describe('A5 stages 4/5: real HTTP registration and lifecycle', () => {
-  const savedFlags = Object.fromEntries(
-    [
-      'APPLICATION_TRASH_ENABLED',
-      'APPLICATION_REGISTRATION_RESTORE_ENABLED',
-    ].map((key) => [key, process.env[key]]),
-  );
   let f: InboxFixture;
   beforeAll(async () => {
     f = await inboxFixture({ monitorCommands: true });
-    const config = f.module.get(ConfigService);
-    config.set('APPLICATION_TRASH_ENABLED', 'true');
-    config.set('APPLICATION_REGISTRATION_RESTORE_ENABLED', 'true');
     await f.module.get(ApplicationLifecycleService).onApplicationShutdown();
     await f.module.get(ApplicationMessagesService).onApplicationShutdown();
     await f.module.get(ApplicationHandoffService).onApplicationShutdown();
@@ -686,12 +676,6 @@ describe('A5 stages 4/5: real HTTP registration and lifecycle', () => {
       () => f?.connection.close(true),
       () => f?.peer.dropDatabase(),
       () => f?.peer.close(true),
-      () => {
-        for (const [key, value] of Object.entries(savedFlags)) {
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
-      },
     ]);
   });
   const admin = (req: any) =>
