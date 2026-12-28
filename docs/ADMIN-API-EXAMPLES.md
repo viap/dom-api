@@ -2624,6 +2624,8 @@ Response:
       "clientName": "Client Request",
       "requestCreatedAt": "2026-01-01T00:00:00.000Z",
       "firstSessionAt": "2026-01-03T00:00:00.000Z",
+      "firstSessionPrice": { "value": 40.799, "currency": "gel" },
+      "firstSessionCommission": { "value": 20.3995, "currency": "gel" },
       "latestSessionAt": "2026-01-12T00:00:00.000Z",
       "firstSessionDelayDays": 2,
       "firstTenSessionCount": 3,
@@ -2688,6 +2690,8 @@ Response:
 }
 ```
 
+`firstSessionPrice` and `firstSessionCommission` are always present, each as `{ value, currency }` or `null`, from the same first session. Values are unrounded, including the raw stored commission; commission is not recalculated. Both are `null` without a usable first-session date. Each amount is normalized independently: a finite number (including zero) with a missing, null or blank currency uses `gel`; a missing/non-finite value or unsupported explicit currency yields `null`. Supported codes are `gel`, `usd`, `eur` and `rub`. This normalization applies only to the audit and its export, without currency conversion or database writes; LTV keeps its existing eligibility, conversion and calculation rules.
+
 ### `PUT /therapy-request-analytics/requests/:therapyRequestId`
 
 Admin-only manual correction endpoint. Corrected fields are marked as manual in `analyticsInference`.
@@ -2705,6 +2709,8 @@ Request:
 ### `GET /therapy-request-analytics/export`
 
 Admin/accountant. Returns an `.xlsx` file respecting current filters. The export intentionally contains request-level client names, descriptions, and lifecycle data. Sheets: raw requests, monthly summary, category breakdown, psychologist KPI scores, and KPI request audit.
+
+The `KPI request audit` sheet includes `First Session Price`, `Price Currency`, `First Session Commission` and `Commission Currency`. Amounts are numeric cells with their original precision, and currencies are normalized codes from the audit. A missing amount leaves its value/currency pair empty; zero remains numeric zero.
 
 ### `POST /therapy-requests/:therapyRequestId/accept`
 
