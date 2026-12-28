@@ -43,6 +43,7 @@ import {
   TherapyRequestAnalyticsLtvSummary,
   TherapyRequestAnalyticsLtvPoint,
   TherapyRequestAnalyticsWarningKey,
+  TherapyRequestAnalyticsSessionMoney,
 } from './types/therapy-request-analytics.types';
 
 const dayMs = 1000 * 60 * 60 * 24;
@@ -353,11 +354,41 @@ type SummaryInputRequest = Pick<
 
 type RequestSessionSummary = {
   firstSessionAt?: number;
+  firstSessionPrice?: unknown;
+  firstSessionCommission?: unknown;
   latestSessionAt?: number;
   linkedSessionCount: number;
   firstTenSessionDates: number[];
   invalidSessionDateCount: number;
 };
+
+// Audit-only compatibility for historical money; never rewrite persisted values.
+function normalizeSessionMoney(
+  raw: unknown,
+): TherapyRequestAnalyticsSessionMoney | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const { value, currency } = raw as { value?: unknown; currency?: unknown };
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return null;
+  }
+  if (
+    currency == null ||
+    (typeof currency === 'string' && currency.trim() === '')
+  ) {
+    return { value, currency: 'gel' };
+  }
+  if (
+    currency === 'gel' ||
+    currency === 'usd' ||
+    currency === 'eur' ||
+    currency === 'rub'
+  ) {
+    return { value, currency };
+  }
+  return null;
+}
 
 export function buildFiniteSessionDateExpression(field = '$dateTime') {
   return {
@@ -450,6 +481,8 @@ export function buildSessionDatePipeline(requestIds: unknown[]) {
       $group: {
         _id: '$therapyRequest',
         firstSessionAt: { $first: '$dateTime' },
+        firstSessionPrice: { $first: '$price' },
+        firstSessionCommission: { $first: '$commission' },
         latestSessionAt: { $last: '$dateTime' },
         firstTenSessionDates: {
           $firstN: { input: '$dateTime', n: 10 },
@@ -666,6 +699,8 @@ export class TherapyRequestAnalyticsService {
       ).filter(isValidTimestamp);
       sessionsByRequest.set(requestId, {
         ...summary,
+        firstSessionPrice: row.firstSessionPrice,
+        firstSessionCommission: row.firstSessionCommission,
         firstSessionAt: isValidTimestamp(row.firstSessionAt)
           ? row.firstSessionAt
           : undefined,
@@ -681,6 +716,8 @@ export class TherapyRequestAnalyticsService {
       const firstSessionAt = requestSessions?.firstSessionAt
         ? new Date(requestSessions.firstSessionAt)
         : undefined;
+      const hasFirstSessionDate =
+        firstSessionAt && Number.isFinite(firstSessionAt.getTime());
       const latestSessionAt = requestSessions?.latestSessionAt
         ? new Date(requestSessions.latestSessionAt)
         : undefined;
@@ -717,6 +754,12 @@ export class TherapyRequestAnalyticsService {
         clientName: request.name,
         requestCreatedAt: request.createdAt,
         firstSessionAt,
+        firstSessionPrice: hasFirstSessionDate
+          ? normalizeSessionMoney(requestSessions?.firstSessionPrice)
+          : null,
+        firstSessionCommission: hasFirstSessionDate
+          ? normalizeSessionMoney(requestSessions?.firstSessionCommission)
+          : null,
         latestSessionAt,
         firstSessionDelayDays:
           firstSessionDelayDays !== null && firstSessionDelayDays >= 0
@@ -1258,6 +1301,14 @@ export class TherapyRequestAnalyticsService {
       { header: 'Client', key: 'clientName', width: 24 },
       { header: 'Created At', key: 'requestCreatedAt', width: 22 },
       { header: 'First Session At', key: 'firstSessionAt', width: 22 },
+      { header: 'First Session Price', key: 'firstSessionPrice', width: 22 },
+      { header: 'Price Currency', key: 'priceCurrency', width: 18 },
+      {
+        header: 'First Session Commission',
+        key: 'firstSessionCommission',
+        width: 26,
+      },
+      { header: 'Commission Currency', key: 'commissionCurrency', width: 22 },
       { header: 'Latest Session At', key: 'latestSessionAt', width: 22 },
       { header: 'First Delay Days', key: 'firstSessionDelayDays', width: 18 },
       {
@@ -1276,6 +1327,10 @@ export class TherapyRequestAnalyticsService {
     lifecycle.requestRows.forEach((row) =>
       requestLifecycleSheet.addRow({
         ...row,
+        firstSessionPrice: row.firstSessionPrice?.value,
+        priceCurrency: row.firstSessionPrice?.currency,
+        firstSessionCommission: row.firstSessionCommission?.value,
+        commissionCurrency: row.firstSessionCommission?.currency,
         warnings: row.warnings.join(', '),
       }),
     );

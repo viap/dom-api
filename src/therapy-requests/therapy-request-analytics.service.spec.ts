@@ -80,6 +80,316 @@ describe('TherapyRequestAnalyticsService', () => {
     });
   });
 
+  mongoBackedIt(
+    'preserves first-session money through real Mongo selection, lifecycle pagination and Excel',
+    async () => {
+      const connection = await mongoose
+        .createConnection(process.env.MONGO_URL as string, {
+          dbName: process.env.MONGO_DBNAME,
+          user: process.env.MONGO_INITDB_ROOT_USERNAME,
+          pass: process.env.MONGO_INITDB_ROOT_PASSWORD,
+        })
+        .asPromise();
+      const collection = connection.db.collection(
+        `therapy_session_audit_money_${Date.now()}`,
+      );
+      const dateTime = Date.parse('2026-12-02T12:00:00Z');
+      const money = (value: number, currency = 'gel') => ({ value, currency });
+      const cases: Array<{
+        name: string;
+        price?: unknown;
+        commission?: unknown;
+        expected: [number | null, string | null, number | null, string | null];
+        dateTime?: number;
+        noSessions?: boolean;
+      }> = [
+        { name: 'tie', price: money(120), expected: [120, 'gel', null, null] },
+        {
+          name: 'zero-date',
+          dateTime: 0,
+          price: money(100),
+          commission: money(50),
+          expected: [null, null, null, null],
+        },
+        {
+          name: 'invalid-date',
+          dateTime: NaN,
+          price: money(999),
+          commission: money(999),
+          expected: [150, 'gel', 75, 'gel'],
+        },
+        {
+          name: 'no-sessions',
+          noSessions: true,
+          expected: [null, null, null, null],
+        },
+        {
+          name: 'rounded-price',
+          price: money(119.99),
+          commission: money(59),
+          expected: [119.99, 'gel', 59, 'gel'],
+        },
+        {
+          name: 'partial',
+          price: money(100),
+          commission: money(25),
+          expected: [100, 'gel', 25, 'gel'],
+        },
+        {
+          name: 'zero',
+          price: money(0),
+          commission: money(0),
+          expected: [0, 'gel', 0, 'gel'],
+        },
+        {
+          name: 'different',
+          price: money(120),
+          commission: money(0, 'usd'),
+          expected: [120, 'gel', 0, 'usd'],
+        },
+        {
+          name: 'eur-rub',
+          price: money(100, 'eur'),
+          commission: money(25, 'rub'),
+          expected: [100, 'eur', 25, 'rub'],
+        },
+        { name: 'no-money', expected: [null, null, null, null] },
+        {
+          name: 'zero-without-currency',
+          price: { value: 0 },
+          commission: { value: 0 },
+          expected: [0, 'gel', 0, 'gel'],
+        },
+      ];
+      for (const currency of [undefined, null, '', '  ']) {
+        cases.push(
+          {
+            name: `price-currency-${String(currency)}`,
+            price: { value: 0, currency },
+            commission: money(25, 'usd'),
+            expected: [0, 'gel', 25, 'usd'],
+          },
+          {
+            name: `commission-currency-${String(currency)}`,
+            price: money(100, 'usd'),
+            commission: { value: 25, currency },
+            expected: [100, 'usd', 25, 'gel'],
+          },
+        );
+      }
+      for (const invalid of [
+        undefined,
+        null,
+        { currency: 'usd' },
+        { value: null },
+        { value: '12' },
+        money(NaN),
+        money(Infinity),
+        money(-Infinity),
+        money(10, 'gbp'),
+      ]) {
+        cases.push(
+          {
+            name: `invalid-price-${cases.length}`,
+            price: invalid,
+            commission: money(60),
+            expected: [null, null, 60, 'gel'],
+          },
+          {
+            name: `invalid-commission-${cases.length}`,
+            price: money(150),
+            commission: invalid,
+            expected: [150, 'gel', null, null],
+          },
+        );
+      }
+      // Keep the shared precision fixture beyond the default first page.
+      cases.push({
+        name: 'precision',
+        price: money(40.799),
+        commission: money(20.3995),
+        expected: [40.799, 'gel', 20.3995, 'gel'],
+      });
+      const requests = cases.map((entry) => ({
+        _id: new mongoose.Types.ObjectId(),
+        name: entry.name,
+        createdAt: new Date('2026-12-01T12:00:00Z'),
+        accepted: true,
+        psychologist: { _id: id('psychologist-1'), user: { name: 'Dr One' } },
+      }));
+      const find = jest.fn().mockReturnValue(chain(requests));
+      const service = new TherapyRequestAnalyticsService(
+        { find, countDocuments: () => countChain(requests.length) } as any,
+        {
+          aggregate: (pipeline: unknown[]) => ({
+            exec: () => collection.aggregate(pipeline as any[]).toArray(),
+          }),
+          countDocuments: () => countChain(0),
+        } as any,
+        {} as any,
+      );
+      try {
+        const sessions = cases.flatMap((entry, index) => {
+          if (entry.noSessions) return [];
+          const firstId = new mongoose.Types.ObjectId();
+          const secondId = new mongoose.Types.ObjectId();
+          const therapyRequest = requests[index]._id;
+          // Reverse insertion, equal timestamps: _id must break the tie.
+          return [
+            {
+              _id: secondId,
+              therapyRequest,
+              dateTime,
+              price: money(150),
+              commission: money(75),
+            },
+            {
+              _id: firstId,
+              therapyRequest,
+              dateTime: entry.dateTime ?? dateTime,
+              price: entry.price,
+              commission: entry.commission,
+            },
+          ];
+        });
+        sessions.push({
+          _id: new mongoose.Types.ObjectId(),
+          therapyRequest: new mongoose.Types.ObjectId(),
+          dateTime: dateTime - 1,
+          price: money(999),
+          commission: money(999),
+        });
+        await collection.insertMany(sessions, { ignoreUndefined: true });
+        const before = await collection.find().sort({ _id: 1 }).toArray();
+        const all = await service.getLifecycle({ limit: '1000' });
+        expect(all.requestRowsTotal).toBe(cases.length);
+        expect(all.noSessionRequestCount).toBe(1);
+        const rows = new Map(
+          all.requestRows.map((row) => [row.requestId, row]),
+        );
+        for (const [index, entry] of cases.entries()) {
+          const row = rows.get(requests[index]._id.toString());
+          expect(row).toBeDefined();
+          const [price, priceCurrency, commission, commissionCurrency] =
+            entry.expected;
+          expect(row.firstSessionPrice).toEqual(
+            price === null ? null : { value: price, currency: priceCurrency },
+          );
+          expect(row.firstSessionCommission).toEqual(
+            commission === null
+              ? null
+              : { value: commission, currency: commissionCurrency },
+          );
+          expect(row.firstSessionAt).toEqual(
+            entry.noSessions || entry.dateTime === 0
+              ? undefined
+              : new Date(dateTime),
+          );
+          expect(row.warnings).toEqual(
+            Number.isNaN(entry.dateTime)
+              ? ['invalid_session_date_ignored']
+              : [],
+          );
+        }
+        const firstPage = await service.getLifecycle({});
+        const secondPage = await service.getLifecycle({ offset: '20' });
+        expect(firstPage.requestRows).toHaveLength(20);
+        expect(secondPage.requestRows.map((row) => row.requestId)).toContain(
+          requests.at(-1)._id.toString(),
+        );
+        expect(secondPage.allPsychologists).toEqual(all.allPsychologists);
+        expect(find).toHaveBeenCalledWith({ accepted: true });
+
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(
+          await service.exportXlsx({ limit: '1', offset: '20' }),
+        );
+        const sheet = workbook.getWorksheet('KPI request audit');
+        const columns = new Map<string, number>();
+        sheet
+          .getRow(1)
+          .eachCell((cell, index) => columns.set(String(cell.value), index));
+        const headers = [
+          'First Session Price',
+          'Price Currency',
+          'First Session Commission',
+          'Commission Currency',
+        ];
+        headers.forEach((header) => expect(columns.has(header)).toBe(true));
+        const exported = new Map<string, ExcelJS.Row>();
+        sheet.eachRow((row, number) => {
+          if (number > 1)
+            exported.set(
+              String(row.getCell(columns.get('Request ID')).value),
+              row,
+            );
+        });
+        expect(exported.size).toBe(cases.length);
+        cases.forEach((entry, index) => {
+          const row = exported.get(requests[index]._id.toString());
+          expect(
+            headers.map((header) => row.getCell(columns.get(header)).value),
+          ).toEqual(entry.expected);
+          for (const column of [0, 2]) {
+            if (entry.expected[column] !== null) {
+              expect(row.getCell(columns.get(headers[column])).type).toBe(
+                ExcelJS.ValueType.Number,
+              );
+            }
+          }
+        });
+        expect(await collection.find().sort({ _id: 1 }).toArray()).toEqual(
+          before,
+        );
+      } finally {
+        await collection.drop().catch(() => undefined);
+        await connection.close();
+      }
+    },
+  );
+
+  it.each([undefined, NaN, Infinity, 0, 8.64e15 + 1])(
+    'suppresses both amounts when the computed first date is unusable (%s)',
+    async (firstSessionAt) => {
+      const service = new TherapyRequestAnalyticsService(
+        {
+          find: () =>
+            chain([
+              {
+                _id: id('request-1'),
+                createdAt: new Date('2026-01-01'),
+                name: 'Client',
+              },
+            ]),
+        } as any,
+        {
+          aggregate: jest
+            .fn()
+            .mockReturnValueOnce(
+              aggregateChain([{ _id: id('request-1'), linkedSessionCount: 1 }]),
+            )
+            .mockReturnValueOnce(
+              aggregateChain([
+                {
+                  _id: id('request-1'),
+                  firstSessionAt,
+                  firstSessionPrice: { value: 120, currency: 'gel' },
+                  firstSessionCommission: { value: 60, currency: 'gel' },
+                },
+              ]),
+            ),
+          countDocuments: () => countChain(0),
+        } as any,
+        {} as any,
+      );
+      const result = await service.getLifecycle({});
+      expect(result.requestRows[0]).toMatchObject({
+        firstSessionPrice: null,
+        firstSessionCommission: null,
+      });
+    },
+  );
+
   it('derives an exact median from the bounded 1..10 histogram', () => {
     expect(deriveExactMedianFromHistogram([0, 2, 0, 1])).toEqual({
       median: 2,
@@ -2050,6 +2360,8 @@ describe('TherapyRequestAnalyticsService', () => {
 
       return {
         _id: request._id,
+        firstSessionPrice: { value: 40.799, currency: 'gel' },
+        firstSessionCommission: { value: 20.3995, currency: 'gel' },
         firstSessionAt: new Date(`2026-02-${day}T00:00:00Z`).getTime(),
         latestSessionAt: new Date(`2026-02-${day}T00:00:00Z`).getTime(),
         firstTenSessionDates: [
@@ -2070,19 +2382,52 @@ describe('TherapyRequestAnalyticsService', () => {
         aggregate: jest
           .fn()
           .mockReturnValueOnce(aggregateChain(sessionCountRows))
+          .mockReturnValueOnce(aggregateChain(sessionDateRows))
+          .mockReturnValueOnce(aggregateChain(sessionCountRows))
           .mockReturnValueOnce(aggregateChain(sessionDateRows)),
         countDocuments: jest.fn().mockReturnValue(countChain(0)),
       } as any,
       { find: jest.fn() } as any,
     );
 
+    const lifecycle = await service.getLifecycle({ offset: '20' });
+    expect(lifecycle.requestRows[0]).toMatchObject({
+      requestId: 'request-21',
+      firstSessionPrice: { value: 40.799, currency: 'gel' },
+      firstSessionCommission: { value: 20.3995, currency: 'gel' },
+    });
     const buffer = await service.exportXlsx({});
 
     expect(Buffer.isBuffer(buffer)).toBe(true);
     expect(buffer.subarray(0, 2).toString()).toBe('PK');
-    expect(find).toHaveBeenCalledTimes(2);
+    expect(find).toHaveBeenCalledTimes(3);
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(buffer);
+    const auditSheet = workbook.getWorksheet('KPI request audit');
+    const columns = new Map<string, number>();
+    auditSheet
+      .getRow(1)
+      .eachCell((cell, index) => columns.set(String(cell.value), index));
+    const lastRequest = auditSheet
+      .getRows(2, 21)
+      .find(
+        (row) => row.getCell(columns.get('Request ID')).value === 'request-21',
+      );
+    expect(lastRequest).toBeDefined();
+    for (const [header, expected] of [
+      ['First Session Price', 40.799],
+      ['First Session Commission', 20.3995],
+    ] as const) {
+      const cell = lastRequest.getCell(columns.get(header));
+      expect(cell.value).toBe(expected);
+      expect(cell.type).toBe(ExcelJS.ValueType.Number);
+    }
+    expect(lastRequest.getCell(columns.get('Price Currency')).value).toBe(
+      'gel',
+    );
+    expect(lastRequest.getCell(columns.get('Commission Currency')).value).toBe(
+      'gel',
+    );
     const psychologistSheet = workbook.getWorksheet('Psychologist KPI scores');
     expect(psychologistSheet).toBeDefined();
     const psychologistRows: Array<{
@@ -2104,6 +2449,18 @@ describe('TherapyRequestAnalyticsService', () => {
       psychologistName: 'Dr 11',
     });
     expect(psychologistRows).toHaveLength(21);
+  });
+
+  it('allows the exact export count limit for both request cohorts', async () => {
+    const find = jest.fn().mockReturnValue(chain([]));
+    const service = new TherapyRequestAnalyticsService(
+      { find, countDocuments: () => countChain(10_000) } as any,
+      { countDocuments: () => countChain(0) } as any,
+      {} as any,
+    );
+    const buffer = await service.exportXlsx({});
+    expect(Buffer.isBuffer(buffer)).toBe(true);
+    expect(find).toHaveBeenCalledTimes(2);
   });
 
   it('refuses exports when the lifecycle rows exceed the limit', async () => {

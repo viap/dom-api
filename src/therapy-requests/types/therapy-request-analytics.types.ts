@@ -170,6 +170,11 @@ export interface TherapyRequestAnalyticsWeeklySessionsPoint {
   total: number;
 }
 
+export interface TherapyRequestAnalyticsSessionMoney {
+  value: number;
+  currency: 'gel' | 'usd' | 'eur' | 'rub';
+}
+
 export interface TherapyRequestAnalyticsLifecycleRow {
   requestId: string;
   psychologistId?: string;
@@ -177,6 +182,8 @@ export interface TherapyRequestAnalyticsLifecycleRow {
   clientName: string;
   requestCreatedAt: Date;
   firstSessionAt?: Date;
+  firstSessionPrice: TherapyRequestAnalyticsSessionMoney | null;
+  firstSessionCommission: TherapyRequestAnalyticsSessionMoney | null;
   latestSessionAt?: Date;
   firstSessionDelayDays: number | null;
   firstTenSessionCount: number;
