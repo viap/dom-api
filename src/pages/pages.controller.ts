@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -55,6 +56,7 @@ export class PagesController {
     );
   }
 
+  @AdminRoleAccess()
   @Get('admin/global')
   @Roles(Role.Admin, Role.Editor)
   findAllGlobal(
@@ -67,6 +69,7 @@ export class PagesController {
     return this.pagesService.findAllGlobal(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin/all')
   @Roles(Role.Admin, Role.Editor)
   findAllAdmin(
@@ -79,6 +82,7 @@ export class PagesController {
     return this.pagesService.findAllAdmin(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin/domain')
   @Roles(Role.Admin, Role.Editor)
   findAllByDomainIdAdmin(
@@ -92,12 +96,14 @@ export class PagesController {
     return this.pagesService.findAllByDomainIdAdmin(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin/:id')
   @Roles(Role.Admin, Role.Editor)
   findAdminOne(@Param('id') id: string) {
     return this.pagesService.findAdminOne(id);
   }
 
+  @AdminRoleAccess()
   @Post('admin/bulk')
   @Roles(Role.Admin, Role.Editor)
   findManyAdmin(
@@ -106,6 +112,7 @@ export class PagesController {
     return this.pagesService.findManyAdminByIds(body.ids);
   }
 
+  @AdminRoleAccess()
   @Post('admin/entity-collection/preview')
   @Roles(Role.Admin, Role.Editor)
   async previewEntityCollection(
@@ -232,6 +239,7 @@ export class PagesController {
     );
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -242,6 +250,7 @@ export class PagesController {
     return this.pagesService.create(createPageDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -252,6 +261,7 @@ export class PagesController {
     return this.pagesService.update(id, updatePageDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)

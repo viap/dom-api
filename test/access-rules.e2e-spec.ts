@@ -148,7 +148,10 @@ describe('Access rules (e2e)', () => {
       [
         User.name,
         model({
-          findById: (userId: string) => users[userId] ?? null,
+          findById: (userId: string) =>
+            users[userId]
+              ? { ...users[userId], $clone: () => ({ ...users[userId] }) }
+              : null,
           findOneAndUpdate: (filter: {
             _id: string;
             roles?: { $nin: string[] };
@@ -220,6 +223,52 @@ describe('Access rules (e2e)', () => {
         .expect(status);
     },
   );
+
+  it('restricts a selected psychologist and denies unmarked editor routes', async () => {
+    const previous = process.env.WEB_CLIENT_NAME;
+    process.env.WEB_CLIENT_NAME = 'access-web';
+    const old = users[ADMIN].roles;
+    users[ADMIN].roles = ['admin', 'editor', 'psychologist'];
+    try {
+      const sign = (activeRole: string) =>
+        app
+          .get(JwtService)
+          .sign({
+            purpose: 'admin-role',
+            sub: ADMIN,
+            authMethod: 'password',
+            webCredentialVersion: 0,
+            clientName: 'access-web',
+            activeRole,
+          });
+      const http = request(app.getHttpServer());
+      await http
+        .put('/users/' + PLAIN)
+        .auth(sign('editor'), { type: 'bearer' })
+        .send({ name: 'Blocked' })
+        .expect(403);
+      await http
+        .get('/psychologists/me/clients')
+        .auth(sign('psychologist'), { type: 'bearer' })
+        .expect(403);
+      await http
+        .get('/booking-system/bookings')
+        .auth(sign('tenant'), { type: 'bearer' })
+        .expect(403);
+      await http
+        .get('/therapy-request-analytics/requests/' + REQUEST_OF_P2)
+        .auth(sign('accountant'), { type: 'bearer' })
+        .expect(403);
+      await http
+        .get('/applications/inbox-count')
+        .auth(sign('editor'), { type: 'bearer' })
+        .expect(200);
+    } finally {
+      users[ADMIN].roles = old;
+      if (previous === undefined) delete process.env.WEB_CLIENT_NAME;
+      else process.env.WEB_CLIENT_NAME = previous;
+    }
+  });
 
   it('requires authentication for administrative candidates', () =>
     request(app.getHttpServer())

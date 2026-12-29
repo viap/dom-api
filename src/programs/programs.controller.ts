@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -39,6 +40,7 @@ export class ProgramsController {
     return this.programsService.findAll(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin')
   @Roles(Role.Admin, Role.Editor)
   findAllAdmin(
@@ -48,6 +50,7 @@ export class ProgramsController {
     return this.programsService.findAllAdmin(query);
   }
 
+  @AdminRoleAccess()
   @Post('admin/bulk')
   @Roles(Role.Admin, Role.Editor)
   findManyAdmin(
@@ -69,6 +72,7 @@ export class ProgramsController {
     return this.programsService.findManyByIds(body.ids);
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -79,6 +83,7 @@ export class ProgramsController {
     return this.programsService.create(createProgramDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -89,6 +94,7 @@ export class ProgramsController {
     return this.programsService.update(id, updateProgramDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)

@@ -11,7 +11,11 @@ import {
   Header,
   Post,
   Put,
+  Req,
 } from '@nestjs/common';
+import { maySwitchRole, switchableRoles } from '@/auth/admin-role';
+import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import { Throttle } from '@nestjs/throttler';
 import {
   profileNameSchema,
@@ -56,21 +60,29 @@ export class UsersController {
   }
 
   @Get(currentUserAlias)
-  getMe(@GetUser() user: UserDocument): UserResponseDto {
-    return transformUserToDto(user);
+  @AdminRoleAccess(...switchableRoles)
+  @Header('Cache-Control', 'private, no-store')
+  getMe(@GetUser() user: UserDocument, @Req() request?: EnhancedRequest) {
+    const profile = transformUserToDto(user);
+    return maySwitchRole(request) ? { ...profile, switchableRoles } : profile;
   }
 
   @Patch('me')
+  @AdminRoleAccess(...switchableRoles)
   async updateMe(
     @GetUserContext() actor: UserContext,
     @Body(new JoiValidationPipe(profileNameSchema)) data: { name: string },
+    @Req() request?: EnhancedRequest,
   ) {
-    return transformUserToDto(
+    const profile = transformUserToDto(
       await this.usersService.update(actor.userId, { name: data.name }),
     );
+    if (request?.activeRole) profile.roles = [request.activeRole];
+    return profile;
   }
 
   @Post('me/password')
+  @AdminRoleAccess(...switchableRoles)
   @HttpCode(204)
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   async changePassword(

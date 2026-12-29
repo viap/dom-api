@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -40,6 +41,7 @@ export class ApplicationMessagesController {
     private readonly applicationMessagesService: ApplicationMessagesService,
   ) {}
 
+  @AdminRoleAccess()
   @Get('applications/:applicationId/messages')
   @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)
@@ -67,6 +69,7 @@ export class ApplicationMessagesController {
     return this.applicationMessagesService.reconcileDelivery(id, dto, user);
   }
 
+  @AdminRoleAccess()
   @Post('applications/:applicationId/messages')
   @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)

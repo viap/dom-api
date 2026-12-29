@@ -50,7 +50,10 @@ class InboxTestModule {
       .forRoutes({ path: '*', method: RequestMethod.ALL });
   }
 }
-export async function inboxFixture({ monitorCommands = false } = {}) {
+export async function inboxFixture({
+  monitorCommands = false,
+  rateLimit = false,
+} = {}) {
   const url = new URL(inboxTestUrl());
   url.pathname = `/inbox_${randomUUID().replace(/-/g, '')}_test`;
   const testUrl = url.toString();
@@ -74,7 +77,9 @@ export async function inboxFixture({ monitorCommands = false } = {}) {
           monitorCommands,
         }),
       ),
-      ThrottlerModule.forRoot([{ ttl: 60000, limit: 300, skipIf: () => true }]),
+      ThrottlerModule.forRoot([
+        { ttl: 60000, limit: 300, ...(!rateLimit && { skipIf: () => true }) },
+      ]),
       ApplicationMessagingPolicyModule,
       UsersModule,
       AuthModule,

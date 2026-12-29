@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import { ApplicationFormType } from '@/applications/enums/application-form-type.enum';
 import {
   ApplicationNotificationEligibleUserDto,
@@ -18,11 +19,13 @@ export class ApplicationNotificationRoutesController {
     private readonly routesService: ApplicationNotificationRoutesService,
   ) {}
 
+  @AdminRoleAccess()
   @Get()
   getAll(): Promise<Array<ApplicationNotificationRouteDto>> {
     return this.routesService.getAll();
   }
 
+  @AdminRoleAccess()
   @Get('eligible-users')
   getEligibleUsers(): Promise<Array<ApplicationNotificationEligibleUserDto>> {
     return this.routesService.getEligibleUsers();

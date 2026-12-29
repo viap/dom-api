@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -47,6 +48,7 @@ export class EventsController {
     );
   }
 
+  @AdminRoleAccess()
   @Post('admin/bulk')
   @Roles(Role.Admin, Role.Editor)
   findManyAdmin(
@@ -55,6 +57,7 @@ export class EventsController {
     return this.eventsService.findManyAdminByIds(body.ids);
   }
 
+  @AdminRoleAccess()
   @Get('admin')
   @Roles(Role.Admin, Role.Editor)
   findAllAdmin(
@@ -108,6 +111,7 @@ export class EventsController {
     );
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -118,6 +122,7 @@ export class EventsController {
     return this.eventsService.create(createEventDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -128,6 +133,7 @@ export class EventsController {
     return this.eventsService.update(id, updateEventDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)

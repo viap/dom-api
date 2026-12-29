@@ -88,6 +88,63 @@ describe('AuthGuard', () => {
     },
   );
 
+  it('projects one role on a distinct document, retaining the real actor and timezone', async () => {
+    const previous = process.env.WEB_CLIENT_NAME;
+    process.env.WEB_CLIENT_NAME = 'web';
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const user = {
+        roles: [Role.Admin, Role.Accountant],
+        timeZone: '+04:00',
+        $clone() {
+          return { ...this };
+        },
+      };
+      usersService.getSessionUser.mockResolvedValue(user as any);
+      const payload = {
+        purpose: 'admin-role',
+        sub: 'owner',
+        clientName: 'web',
+        authMethod: 'password',
+        webCredentialVersion: 0,
+        activeRole: Role.Editor,
+        iat: now,
+        exp: now + 5,
+      } as const;
+      authService.verifyToken.mockResolvedValue(payload);
+      const req: any = { headers: { authorization: 'Bearer token' } };
+      await guard.canActivate(createContext(req));
+      expect(req.user).not.toBe(user);
+      expect(user.roles).toEqual([Role.Admin, Role.Accountant]);
+      expect(req.user).toMatchObject({
+        timeZone: '+04:00',
+        roles: [Role.Editor],
+      });
+      expect(req.userContext).toEqual({
+        userId: 'owner',
+        roles: [Role.Editor],
+        authMethod: 'password',
+        clientName: 'web',
+        webCredentialVersion: 0,
+      });
+      for (const changes of [
+        { mustChangePassword: true },
+        { webCredentialVersion: 1 },
+        null,
+      ]) {
+        usersService.getSessionUser.mockResolvedValue(
+          changes ? ({ ...user, ...changes } as any) : null,
+        );
+        await expect(guard.canActivate(createContext(req))).rejects.toThrow(
+          UnauthorizedException,
+        );
+      }
+    } finally {
+      if (previous === undefined) delete process.env.WEB_CLIENT_NAME;
+      else process.env.WEB_CLIENT_NAME = previous;
+    }
+  });
+
   it('rejects tokens of deleted users', async () => {
     authService.verifyToken.mockResolvedValue({
       userId: 'user-id',
