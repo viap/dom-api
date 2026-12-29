@@ -3,7 +3,7 @@ import { mongo } from 'mongoose';
 
 type Command = Record<string, any>;
 /** Real Mongo wire proxy. Keeps the upstream alive after the driver's timeout. */
-export async function registrationTcpProxy(port: number) {
+export async function registrationTcpProxy(port: number, listenPort = 0) {
   const sockets = new Set<Socket>();
   let armed: {
     matches: (command: Command) => boolean;
@@ -92,7 +92,13 @@ export async function registrationTcpProxy(port: number) {
       if (!holding) client.end();
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenPort, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
   return {
     port: (server.address() as net.AddressInfo).port,
     arm(matches: (command: Command) => boolean, response = false) {

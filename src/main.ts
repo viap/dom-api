@@ -3,7 +3,10 @@ import { join } from 'path';
 import { static as serveStatic } from 'express';
 import { parseCorsOrigins } from '@/common/utils/web-origin';
 import { existsSync } from 'node:fs';
-import { startupReadiness } from './psychologists/course-schema-version';
+import {
+  LocalCourseSchemaError,
+  startupReadiness,
+} from './psychologists/course-schema-version';
 import { useLegacyCourseSchema } from './psychologists/course-runtime';
 import { MigrationError } from './psychologists/course-migration-snapshot';
 
@@ -17,6 +20,10 @@ async function bootstrap() {
         ? error.message
         : 'COURSE_SCHEMA_UNAVAILABLE',
     );
+    if (error instanceof LocalCourseSchemaError)
+      console.error(
+        'Local domData recovery: docs/specs/local-development.md#local-domdata-recovery',
+      );
     process.exitCode = 1;
     return;
   }

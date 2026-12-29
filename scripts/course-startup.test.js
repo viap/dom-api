@@ -147,10 +147,10 @@ test(
           path.join(candidate, 'psychologists/course-migration-cli.js'),
           ...a,
         ]);
-      function ok(r) {
+      const ok = (r) => {
         assert.equal(r.status, 0, r.stderr);
         return JSON.parse(r.stdout);
-      }
+      };
       const prod = ['--course-production'];
       const development = ['--course-local-development'];
       const runtimeEnv = (overrides) => ({
@@ -169,19 +169,19 @@ test(
           ],
           config,
         );
-      function denied(config, pattern, args = prod) {
+      const denied = (config, pattern, args = prod) => {
         const r = run([main, ...args], config);
         assert.equal(r.status, 1, r.stderr);
         assert.match(r.stderr, pattern);
         assert.doesNotMatch(r.stdout, /Nest application successfully started/);
-      }
+      };
       // Bind test listeners to loopback, including Socket.IO's separate server.
       const preload = path.join(dir, 'loopback.cjs');
       writeFileSync(
         preload,
         "const n=require('node:net'),listen=n.Server.prototype.listen;n.Server.prototype.listen=function(...a){if(typeof a[0]==='number'||typeof a[0]==='string'&&/^\\d+$/.test(a[0])){if(typeof a[1]==='string')a[1]='127.0.0.1';else a.splice(1,0,'127.0.0.1')}return listen.apply(this,a)}",
       );
-      async function boot(config, args = prod, business) {
+      const boot = async (config, args = prod, business) => {
         const child = spawn(process.execPath, ['-r', preload, main, ...args], {
           cwd: dir,
           env: config,
@@ -213,7 +213,7 @@ test(
           await stopped;
           clearTimeout(kill);
         }
-      }
+      };
       await t.test(
         'operator file uses the API connection and refuses a different target or backup',
         async () => {
@@ -709,7 +709,7 @@ test(
           ]) {
             const result = cli(...args);
             assert.equal(result.status, 1);
-            assert.match(result.stderr, /CATALOG_DRIFT|TOOL_VERSION/);
+            assert.match(result.stderr, /^TOOL_VERSION$/m);
           }
           await boot(runtimeEnv());
         },
@@ -803,6 +803,11 @@ test(
           );
           await boot(dev, development);
           await boot(dev, []);
+          const unlinked = { _id: id(), psychologist: id(), accepted: true };
+          const requests = local.collection('therapyrequests');
+          await requests.insertOne(unlinked);
+          denied(dev, /UNATTESTED_HISTORICAL_CASE/, development);
+          await requests.deleteOne({ _id: unlinked._id });
           await local
             .collection('psychologists')
             .insertOne({ user: admin, clients: [{ user: admin }] });

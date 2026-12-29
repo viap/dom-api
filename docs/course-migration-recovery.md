@@ -150,7 +150,11 @@ The initializer requires the single empty anchor with default options and only i
 
 ## Development
 
-Use `config/.env.example` with `npm run start:dev`, a dedicated standalone and synthetic data. The dev and debug commands explicitly select local startup. Local startup requires `NODE_ENV=dev`, a single numeric loopback URI with explicit port and no credentials, and `dom_course_dev` (or a per-test suffix consisting of an underscore and 24 lowercase hex digits). It admits a new database with zero namespaces. For an existing development DB it checks all four domain namespaces and schema invariants, with no exception allowance. To verify signed historical cases on an isolated copy, use the operator CLI and proof for **that local target**.
+For [daily development](specs/local-development.md#daily-startup), use `NODE_ENV=dev` and either `npm run start:dev` or `npm run start:debug`. Both pass the required `--course-local-development` flag. The authenticated local path requires exactly `MONGO_DBNAME=domData`, nonblank `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD`, and a writable standalone on loopback port 27017 with the supported v1 marker and all four domain collections. A normal restart needs no receipt, migration key or TTL change.
+
+Only after a separately authorized full reset, follow the [fresh installation procedure](specs/local-development.md#local-domdata-recovery) for an already empty local target.
+
+The synthetic path still requires numeric loopback with an explicit port, no MongoDB credentials and `dom_course_dev` (optionally suffixed with an underscore and 24 lowercase hex digits). It accepts an empty database and checks all four domain namespaces and invariants without exceptions on restart. To verify signed historical cases on an isolated copy, use the operator CLI and proof for that local target.
 
 ### Run the isolated recovery rehearsal
 

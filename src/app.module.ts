@@ -8,7 +8,7 @@ import {
   MongoConnectionsModule,
   mongoConnectionInput,
 } from '@/events/registration-connection';
-import { mongoRuntimeOptions } from './mongo-runtime-options';
+import { applicationMongoInput } from './mongo-runtime-options';
 import { ApiClientsModule } from './api-clients/api-clients.module';
 import { ApplicationsModule } from './applications/applications.module';
 import { AppController } from './app.controller';
@@ -36,6 +36,11 @@ import { UsersModule } from './users/users.module';
 import { cwd } from 'process';
 import { ApplicationMessagingPolicyModule } from './common/application-messaging/application-messaging-policy.module';
 
+function applicationConnection() {
+  const { uri, options } = applicationMongoInput();
+  return mongoConnectionInput(uri, options);
+}
+
 @Module({
   imports: [
     ConfigModule.forRoot({
@@ -49,9 +54,7 @@ import { ApplicationMessagingPolicyModule } from './common/application-messaging
         limit: 300,
       },
     ]),
-    MongoConnectionsModule.forRoot(
-      mongoConnectionInput(process.env.MONGO_URL, mongoRuntimeOptions()),
-    ),
+    MongoConnectionsModule.forRoot(applicationConnection()),
     UsersModule,
     AuthModule,
     ApiClientsModule,
