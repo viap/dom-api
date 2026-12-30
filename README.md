@@ -12,7 +12,7 @@ A comprehensive NestJS-based REST API for a therapy/psychology platform that man
 - **Security**: NoSQL injection prevention, CORS, input sanitization
 - **Testing**: Jest with unit, integration, and e2e tests
 
-Use a dedicated local standalone for the first development start. The sample configuration and watch command below use a synthetic database on loopback. Subsequent starts check its course identities. Production launches via PM2 or `npm run start:prod` read the course schema version from MongoDB. An existing legacy database can run the API before the offline cutover. A new installation uses an independently identified empty database. [Operator commands](docs/prepare-client-entries.md)
+Use one prepared, authenticated local `domData` for daily development with `npm run start:dev` or `npm run start:debug`. Both commands check schema v1 and its four collections before loading Nest. No migration runs at startup. An isolated synthetic database is still supported. Production keeps its existing v1 and pre-cutover legacy checks. See [local development](docs/specs/local-development.md) and the [operator guide](docs/prepare-client-entries.md).
 
 ## ✨ Core Features
 
@@ -71,10 +71,10 @@ Use a dedicated local standalone for the first development start. The sample con
 
 3. **Environment Configuration**
 
-   Copy the example and set the local JWT secret (at least 32 characters) and API client credentials.
+   For a new checkout, copy the example once. Set the local JWT secret (at least 32 characters), API client credentials and local MongoDB credentials. Preserve existing local settings.
 
    ```sh
-   cp config/.env.example config/.env
+   cp -n config/.env.example config/.env
    ```
 
    `CORS_ORIGINS` accepts a comma-separated list of exact origins. With `NODE_ENV=dev`, the optional entry `http://localhost:3000-3999` allows HTTP on `localhost` for ports 3000 through 3999 inclusive. Empty/omitted values default to `http://localhost:3006`.
@@ -91,11 +91,9 @@ Use a dedicated local standalone for the first development start. The sample con
 
 4. **Database Setup**
 
-   Start the dedicated local MongoDB once. On subsequent runs use `docker start dom-course-dev` if it has stopped.
+   Confirm that the local MongoDB container owns loopback port 27017 and that no tunnel forwards it. Use `NODE_ENV=dev`, `MONGO_URL=mongodb://127.0.0.1:27017` (or `mongodb://localhost:27017`), `MONGO_DBNAME=domData`, and the local `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD`. Stop any other API using this database. For an empty or incomplete database see [local recovery](docs/specs/local-development.md#local-domdata-recovery).
 
-   ```sh
-   docker run -d --name dom-course-dev -p 127.0.0.1:27028:27017 mongo:7
-   ```
+   For isolated synthetic data use an unauthenticated standalone on a separate numeric loopback port with `dom_course_dev` and both MongoDB credentials unset. Tests that drop databases require a separate disposable `MONGO_TEST_URL`. Never point them at the development database.
 
 5. **Start the application**
    ```bash
@@ -106,7 +104,7 @@ Use a dedicated local standalone for the first development start. The sample con
 
 ```bash
 # Development
-npm run start:dev          # Watch the isolated local database
+npm run start:dev          # Watch the configured local database
 npm run start:debug        # Start with debug mode
 
 # Building

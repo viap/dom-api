@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -68,6 +69,7 @@ export class ApplicationsController {
     return this.applicationsService.createFromPublicWeb(dto);
   }
 
+  @AdminRoleAccess()
   @Get()
   @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)
@@ -78,6 +80,7 @@ export class ApplicationsController {
     return this.applicationsService.findAll(query);
   }
 
+  @AdminRoleAccess()
   @Get('inbox-count')
   @Roles(Role.Admin, Role.Editor)
   @Header('Cache-Control', 'private, no-store')
@@ -85,6 +88,7 @@ export class ApplicationsController {
     return { count: await this.applicationsService.countInbox() };
   }
 
+  @AdminRoleAccess()
   @Get('capabilities')
   @Roles(Role.Admin, Role.Editor)
   @Header('Cache-Control', 'private, no-store')
@@ -92,18 +96,21 @@ export class ApplicationsController {
     return this.applicationsService.capabilities(actor.roles);
   }
 
+  @AdminRoleAccess()
   @Get('coordinator-candidates')
   @Roles(Role.Admin, Role.Editor)
   coordinatorCandidates() {
     return this.applicationsService.coordinatorCandidates();
   }
 
+  @AdminRoleAccess()
   @Get('coordinator-labels')
   @Roles(Role.Admin, Role.Editor)
   coordinatorLabels() {
     return this.applicationsService.coordinatorLabels();
   }
 
+  @AdminRoleAccess()
   @Get('psychologist-candidates')
   @Roles(Role.Admin, Role.Editor)
   psychologistCandidates() {
@@ -198,6 +205,7 @@ export class ApplicationsController {
     return receipt;
   }
 
+  @AdminRoleAccess()
   @Get(':id')
   @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)
@@ -205,6 +213,7 @@ export class ApplicationsController {
     return this.applicationsService.findOne(id);
   }
 
+  @AdminRoleAccess()
   @Get(':id/handoff-summary')
   @Roles(Role.Admin, Role.Editor)
   @Header('Cache-Control', 'private, no-store')
@@ -212,6 +221,7 @@ export class ApplicationsController {
     return this.applicationsService.handoffSummary(id);
   }
 
+  @AdminRoleAccess()
   @Patch(':id')
   @Header('Cache-Control', 'private, no-store')
   @Roles(Role.Admin, Role.Editor)

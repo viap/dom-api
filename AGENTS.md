@@ -150,6 +150,9 @@ export class MyEntityModule {}
 
 ## Authentication & Authorization
 
+- A working admin role requires method-level `@AdminRoleAccess()` plus effective `@Roles` allowing both Admin and the selected role. Without `@Roles`, pass the explicit allowed roles to the marker. Keep access denied by default and cover additions with the controller matrix and signed-token tests.
+- Use the verified request user/context for authorization and authorship. Never save the role-projected clone or refresh a working token. Keep token expiry and working mode out of the refreshable context.
+
 Password writes use a single conditional MongoDB update over the verified credential state. Preserve the signed authentication method and original credential version through refresh. Keep hashes, rotation flags and credential versions out of user DTOs.
 
 All routes are protected by the global `AuthGuard` + `RolesGuard` in `AppModule`. Never add these guards to individual controllers.

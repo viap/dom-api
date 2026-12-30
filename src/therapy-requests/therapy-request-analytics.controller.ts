@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import { Body, Controller, Get, Param, Put, Query, Res } from '@nestjs/common';
 import { Response } from 'express';
 import { GetUser } from '@/common/user-context/user-context.decorator';
@@ -27,12 +28,14 @@ export class TherapyRequestAnalyticsController {
     private therapyRequestsService: TherapyRequestsService,
   ) {}
 
+  @AdminRoleAccess()
   @Get('filters')
   @Roles(Role.Admin, Role.Accountant)
   getFilters(): Promise<TherapyRequestAnalyticsFiltersResponse> {
     return this.analyticsService.getFilters();
   }
 
+  @AdminRoleAccess()
   @Get('summary')
   @Roles(Role.Admin, Role.Accountant)
   getSummary(
@@ -42,6 +45,7 @@ export class TherapyRequestAnalyticsController {
     return this.analyticsService.getSummary(query);
   }
 
+  @AdminRoleAccess()
   @Get('requests')
   @Roles(Role.Admin, Role.Accountant)
   getRequests(
@@ -58,6 +62,7 @@ export class TherapyRequestAnalyticsController {
     return this.analyticsService.getRequestDetails(therapyRequestId);
   }
 
+  @AdminRoleAccess()
   @Get('lifecycle')
   @Roles(Role.Admin, Role.Accountant)
   getLifecycle(
@@ -66,6 +71,7 @@ export class TherapyRequestAnalyticsController {
     return this.analyticsService.getLifecycle(query);
   }
 
+  @AdminRoleAccess()
   @Get('export')
   @Roles(Role.Admin, Role.Accountant)
   async export(

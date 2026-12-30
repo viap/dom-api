@@ -41,6 +41,7 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
   let sandbox: string;
   const envKeys = [
     'JWT_SECRET',
+    'WEB_CLIENT_NAME',
     'MEDIA_USAGE_WEB_ORIGINS',
     'MEDIA_USAGE_API_BASE_URLS',
     'MEDIA_READ_FALLBACK_DIR',
@@ -88,6 +89,7 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
   beforeAll(async () => {
     sandbox = await mkdtemp(join(tmpdir(), 'dom-media-usages-'));
     process.chdir(sandbox);
+    process.env.WEB_CLIENT_NAME = 'media-web';
     process.env.JWT_SECRET = randomBytes(32).toString('hex');
     process.env.MEDIA_USAGE_WEB_ORIGINS = 'https://web.example.test';
     process.env.MEDIA_USAGE_API_BASE_URLS = 'https://api.example.test/api';
@@ -632,6 +634,32 @@ mongoDescribe('GET /media/admin/:id/usages', () => {
       expect(actual).toEqual(expected);
     },
   );
+
+  it('projects actual working editor scope for uploaded and external media', async () => {
+    const userId = app.get(JwtService).verify(tokens.get('admin')).userId;
+    const original = app
+      .get(JwtService)
+      .sign({
+        userId,
+        authMethod: 'password',
+        clientName: 'media-web',
+        webCredentialVersion: 0,
+      });
+    const { body } = await request(app.getHttpServer())
+      .post('/auth/admin-role')
+      .auth(original, { type: 'bearer' })
+      .send({ role: 'editor' })
+      .expect(200);
+    tokens.set('working', body.auth_token);
+    const file = await uploaded();
+    expect((await manual(file, undefined, 'working')).domainScope).toBe(
+      'activeOnly',
+    );
+    expect((await manual(file, undefined, 'admin')).domainScope).toBe('all');
+    expect(
+      (await manual(await createMedia(), undefined, 'working')).domainScope,
+    ).toBe('notApplicable');
+  });
 
   it('filters domains in MongoDB by current roles, independently of the 20 owner limit', async () => {
     const id = await uploaded();

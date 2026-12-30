@@ -1,12 +1,19 @@
 import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
 import {
   CanActivate,
+  ForbiddenException,
   ExecutionContext,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { UserContext } from '@/common/user-context/user-context.interface';
+import {
+  auditAdminRole,
+  isAdminRoleToken,
+  SessionClaims,
+  switchableRoles,
+} from './admin-role';
+import { Role } from '@/roles/enums/roles.enum';
 import extractTokenFromHeaders from '@/common/utils/extract-token-from-headers';
 import { UsersService } from '@/users/users.service';
 import { AuthService } from './auth.service';
@@ -36,20 +43,31 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException();
     }
 
-    let payload: UserContext | undefined;
+    let verified: SessionClaims | undefined;
     try {
-      payload = await this.authService.verifyToken(token);
+      verified = await this.authService.verifyToken(token);
     } catch {
       throw new UnauthorizedException();
     }
 
-    if (!payload?.userId) {
+    const payload = verified;
+    if (!payload || typeof payload !== 'object')
       throw new UnauthorizedException();
-    }
+    const working = isAdminRoleToken(payload);
+    if (
+      !working &&
+      ('purpose' in payload ||
+        'sub' in payload ||
+        'activeRole' in payload ||
+        typeof payload.userId !== 'string' ||
+        !payload.userId)
+    )
+      throw new UnauthorizedException();
+    const userId = working ? payload.sub : payload.userId;
 
     // Roles come from the database, not the token, so role changes and
     // deleted accounts take effect before the token expires.
-    const user = await this.usersService.getSessionUser(payload.userId);
+    const user = await this.usersService.getSessionUser(userId);
     if (!user) {
       throw new UnauthorizedException();
     }
@@ -69,16 +87,28 @@ export class AuthGuard implements CanActivate {
       method === 'telegram' && payload.webCredentialVersion === undefined;
     if (!telegram && (user.mustChangePassword || !(legacy || password)))
       throw new UnauthorizedException();
-    request.user = user;
+    if (working) {
+      if (!user.roles.includes(Role.Admin))
+        throw new ForbiddenException({ code: 'ADMIN_ROLE_REVOKED' });
+      if (!switchableRoles.includes(payload.activeRole))
+        throw new ForbiddenException({ code: 'ADMIN_ROLE_UNAVAILABLE' });
+      request.activeRole = payload.activeRole;
+      request.user = user.$clone();
+      request.user.roles = [payload.activeRole];
+    } else {
+      request.originalExp = payload.exp;
+      request.user = user;
+    }
     request.userContext = {
-      userId: payload.userId,
-      roles: user.roles,
+      userId,
+      roles: request.user.roles,
       clientName: payload.clientName,
       ...(method ? { authMethod: method } : {}),
       ...(password
         ? { webCredentialVersion: payload.webCredentialVersion }
         : {}),
     };
+    if (working) auditAdminRole(request, payload.activeRole);
     return true;
   }
 }

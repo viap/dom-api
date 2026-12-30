@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -27,6 +28,7 @@ import { LocationQueryParams } from './types/query-params.interface';
 export class LocationsController {
   constructor(private readonly locationsService: LocationsService) {}
 
+  @AdminRoleAccess(Role.Editor)
   @Get()
   findAll(
     @Query(new JoiValidationPipe(locationQuerySchema))
@@ -35,6 +37,7 @@ export class LocationsController {
     return this.locationsService.findAll(query);
   }
 
+  @AdminRoleAccess()
   @Post('bulk')
   @Roles(Role.Admin, Role.Editor)
   findMany(@Body(new JoiValidationPipe(bulkIdsSchema)) body: BulkIdsRequest) {
@@ -46,6 +49,7 @@ export class LocationsController {
     return this.locationsService.findOne(id);
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -56,6 +60,7 @@ export class LocationsController {
     return this.locationsService.create(createLocationDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -66,6 +71,7 @@ export class LocationsController {
     return this.locationsService.update(id, updateLocationDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)
