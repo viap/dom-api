@@ -89,16 +89,26 @@ export function auditAdminRole(
     return;
   const id = requestId(request.get('x-request-id'));
   const actorId = request.userContext.userId;
-  response.once('finish', () =>
+  const record = (status: number) => {
+    response.off('finish', finished);
+    response.off('close', closed);
     logger.log(
       JSON.stringify({
         event: issuing ? 'auth.admin_role.issued' : 'auth.admin_role.mutation',
         actorId,
         role,
         route,
-        status: response.statusCode,
+        status,
         requestId: id,
       }),
-    ),
-  );
+    );
+  };
+  const finished = () => record(response.statusCode);
+  // 499 is an audit-only transport status. The underlying write may still commit.
+  const closed = () =>
+    record(response.writableFinished ? response.statusCode : 499);
+  if (response.destroyed || response.closed || response.writableFinished)
+    return closed();
+  response.once('finish', finished);
+  response.once('close', closed);
 }

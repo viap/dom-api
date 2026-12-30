@@ -1,20 +1,6 @@
 import { ExecutionContext, RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
-import { ApplicationsController } from '@/applications/applications.controller';
-import { ApplicationMessagesController } from '@/applications/application-messages.controller';
-import { ApplicationNotificationRoutesController } from '@/applications/notification-routing/application-notification-routes.controller';
-import { AuthController } from '@/auth/auth.controller';
-import { EventsController } from '@/events/events.controller';
-import { LocationsController } from '@/locations/locations.controller';
-import { MediaController } from '@/media/media.controller';
-import { MenusController } from '@/menus/menus.controller';
-import { PagesController } from '@/pages/pages.controller';
-import { PartnersController } from '@/partners/partners.controller';
-import { PeopleController } from '@/people/people.controller';
-import { ProgramsController } from '@/programs/programs.controller';
-import { TherapyRequestAnalyticsController } from '@/therapy-requests/therapy-request-analytics.controller';
-import { UsersController } from '@/users/users.controller';
 import { Role } from './enums/roles.enum';
 import { RolesGuard } from './roles.guard';
 import { AdminRoleAccess } from './decorators/admin-role-access.decorator';
@@ -81,8 +67,12 @@ const accountant = [
   'lifecycle',
   'export',
 ].map((path) => 'GET therapy-request-analytics/' + path);
-const guard = new RolesGuard(new Reflector());
-function allowed(controller: Function, handler: Function, activeRole: string) {
+function allowed(
+  controller: object,
+  handler: (...args: never[]) => unknown,
+  activeRole: string,
+  guard = new RolesGuard(new Reflector()),
+) {
   return guard.canActivate({
     getClass: () => controller,
     getHandler: () => handler,
@@ -91,42 +81,79 @@ function allowed(controller: Function, handler: Function, activeRole: string) {
     }),
   } as unknown as ExecutionContext);
 }
+// Nest discovers the actual application graph. Preview mode never starts its
+// providers, database connections or queue workers. Load decorators and guard
+// together, including when the test adds a role in an isolated Jest registry.
+async function discoverRoutes() {
+  const { Test } = await import('@nestjs/testing');
+  const { ModulesContainer, DiscoveryService, MetadataScanner } = await import(
+    '@nestjs/core'
+  );
+  const { AppModule } = await import('@/app.module');
+  const { RolesGuard: Guard } = await import('./roles.guard');
+  const { ADMIN_ROLE_ACCESS } = await import(
+    './decorators/admin-role-access.decorator'
+  );
+  const app = await Test.createTestingModule({ imports: [AppModule] }).compile({
+    preview: true,
+  });
+  const discovery = new DiscoveryService(app.get(ModulesContainer));
+  const scanner = new MetadataScanner();
+  const guard = new Guard(new Reflector());
+  const routes: {
+    route: string;
+    marked: boolean;
+    allows: (role: string) => Promise<boolean>;
+  }[] = [];
+  for (const { metatype: controller } of discovery.getControllers()) {
+    for (const name of scanner.getAllMethodNames(controller.prototype)) {
+      const handler = controller.prototype[name];
+      const method = Reflect.getMetadata(METHOD_METADATA, handler);
+      if (method === undefined) continue;
+      const prefix = Reflect.getMetadata(PATH_METADATA, controller);
+      const suffix = Reflect.getMetadata(PATH_METADATA, handler);
+      for (const root of [prefix].flat()) {
+        for (const part of [suffix].flat()) {
+          const path = [root, part]
+            .filter((p) => p && p !== '/')
+            .join('/')
+            .replace(/\(.*?\)/g, '');
+          routes.push({
+            route: RequestMethod[method] + ' ' + path,
+            marked: Reflect.hasMetadata(ADMIN_ROLE_ACCESS, handler),
+            allows: (role: string) => allowed(controller, handler, role, guard),
+          });
+        }
+      }
+    }
+  }
+  return routes;
+}
+
+type Routes = Awaited<ReturnType<typeof discoverRoutes>>;
+async function accessible(routes: Routes, role: string) {
+  const actual: string[] = [];
+  for (const { route, allows } of routes)
+    if (await allows(role)) actual.push(route);
+  return actual.sort();
+}
+
+let routes: Routes;
+beforeAll(async () => {
+  routes = await discoverRoutes();
+});
+it('marks only the approved routes across the entire application', () => {
+  expect(
+    routes
+      .filter(({ marked }) => marked)
+      .map(({ route }) => route)
+      .sort(),
+  ).toEqual([...shared, ...editor, ...accountant].sort());
+});
 it.each(Object.values(Role).filter((role) => role !== Role.Admin))(
   'limits %s to the exact HTTP matrix',
   async (role) => {
-    const actual: string[] = [];
-    for (const controller of [
-      AuthController,
-      UsersController,
-      ApplicationsController,
-      ApplicationMessagesController,
-      ApplicationNotificationRoutesController,
-      EventsController,
-      LocationsController,
-      MediaController,
-      MenusController,
-      PagesController,
-      PeopleController,
-      PartnersController,
-      ProgramsController,
-      TherapyRequestAnalyticsController,
-    ]) {
-      for (const name of Object.getOwnPropertyNames(controller.prototype)) {
-        const handler = controller.prototype[name];
-        const method = Reflect.getMetadata(METHOD_METADATA, handler);
-        if (method === undefined || !(await allowed(controller, handler, role)))
-          continue;
-        const path = [
-          Reflect.getMetadata(PATH_METADATA, controller),
-          Reflect.getMetadata(PATH_METADATA, handler),
-        ]
-          .filter((p) => p && p !== '/')
-          .join('/')
-          .replace(/\(.*?\)/g, '');
-        actual.push(RequestMethod[method] + ' ' + path);
-      }
-    }
-    expect(actual.sort()).toEqual(
+    expect(await accessible(routes, role)).toEqual(
       [
         ...shared,
         ...(role === Role.Editor
@@ -141,9 +168,15 @@ it.each(Object.values(Role).filter((role) => role !== Role.Admin))(
 it('checks method overrides and requires both roles when marked', async () => {
   @Roles(Role.Admin, Role.Editor)
   class Example {
-    @AdminRoleAccess() @Roles(Role.Admin) onlyAdmin() {}
-    @AdminRoleAccess() @Roles(Role.Editor) onlyEditor() {}
-    unmarked() {}
+    @AdminRoleAccess() @Roles(Role.Admin) onlyAdmin() {
+      return true;
+    }
+    @AdminRoleAccess() @Roles(Role.Editor) onlyEditor() {
+      return true;
+    }
+    unmarked() {
+      return true;
+    }
   }
   for (const handler of [
     Example.prototype.onlyAdmin,
@@ -160,21 +193,11 @@ it('includes a new server role in both Joi and shared metadata without granting 
       '@/auth/schemas/joi.admin-role.schema'
     );
     const { switchableRoles } = await import('@/auth/admin-role');
-    const { ADMIN_ROLE_ACCESS } = await import(
-      './decorators/admin-role-access.decorator'
-    );
-    const { UsersController: Users } = await import('@/users/users.controller');
     expect(switchableRoles).toContain('manager');
     expect(adminRoleSchema.validate({ role: 'manager' }).error).toBeUndefined();
-    expect(
-      Reflect.getMetadata(ADMIN_ROLE_ACCESS, Users.prototype.getMe),
-    ).toContain('manager');
-    expect(
-      await allowed(
-        PagesController,
-        PagesController.prototype.findAllAdmin,
-        'manager',
-      ),
-    ).toBe(false);
+    const withManager = await discoverRoutes();
+    expect(await accessible(withManager, 'manager')).toEqual(
+      [...shared].sort(),
+    );
   });
 });
