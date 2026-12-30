@@ -99,6 +99,9 @@ The WS gateway is **pull-based** — clients request data via socket events; the
   same IDs and release only their own fence. Historical preparation uses
   array snapshot CAS. See `docs/prepare-client-entries.md`.
 
+- Therapy-request assignment writers share `therapy-request-assignment` and `TherapyRequestClock`; keep assignment and course revisions independent, preserve the original creator, and classify raw forward/reverse source links before choosing an ordinary or linked write. BOT decisions retain their original selection through CAS; continuation authorizes only its captured acceptance operation.
+- `therapy-reminders-v1` uses independent stage grants and durable result history. Linked grants retain the Application delivery fence and lifecycle reconciliation; `unknown` never permits an automatic resend. The reminder import CLI calculates without writes or workers and applies only through the same fenced transitions. See `docs/therapy-request-reminders.md`.
+
 
 - Preview cancellation is execution state, separate from ordering identity. Propagate disconnect signals through preview admission and cursor cleanup; only typed overload/deadline failures permit public Default fallback.
 

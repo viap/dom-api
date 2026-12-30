@@ -1,0 +1,207 @@
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { JwtService } from '@nestjs/jwt';
+import { MongooseModule } from '@nestjs/mongoose';
+import http from 'supertest';
+import { TestAppModule } from './test-app.module';
+import {
+  reminderFixture,
+  ReminderFixture,
+  reminderMongoDescribe,
+} from './therapy-request-reminders.fixture';
+import { TherapyRequestRemindersService } from '@/therapy-requests/therapy-request-reminders.service';
+import { TherapyRequestClock } from '@/therapy-requests/therapy-request-clock';
+import { ApplicationHandoffService } from '@/applications/application-handoff.service';
+import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
+import { oid } from '@/psychologists/course-records';
+import { Role } from '@/roles/enums/roles.enum';
+
+reminderMongoDescribe(
+  'reminder HTTP with signed authentication and real ownership guard',
+  () => {
+    let f: ReminderFixture, app: INestApplication;
+    const previousBot = process.env.BOT_CLIENT_NAME;
+    beforeAll(async () => {
+      f = await reminderFixture();
+      process.env.BOT_CLIENT_NAME = f.actor.clientName;
+      const module = await Test.createTestingModule({
+        imports: [
+          MongooseModule.forRoot(f.reminderTestUrl, {
+            autoCreate: false,
+            autoIndex: false,
+          }),
+          TestAppModule,
+        ],
+      }).compile();
+      app = module.createNestApplication();
+      await app.init();
+      await app.get(TherapyRequestRemindersService).beforeApplicationShutdown();
+      await app.get(ApplicationHandoffService).beforeApplicationShutdown();
+      await app
+        .get(ApplicationAssignmentDeliveryService)
+        .beforeApplicationShutdown();
+      app.get(TherapyRequestClock).setClock(() => f.clock.now());
+    }, 15000);
+    beforeEach(() => f.seed());
+    afterAll(async () => {
+      await app?.close();
+      await f?.close();
+      if (previousBot === undefined) delete process.env.BOT_CLIENT_NAME;
+      else process.env.BOT_CLIENT_NAME = previousBot;
+    });
+    const route = () => '/therapy-requests/' + f.ids.request;
+    function call(
+      method: 'get' | 'post' | 'put',
+      path: string,
+      user = f.ids.ownerUser,
+      bot = true,
+    ) {
+      const token = app.get(JwtService).sign({
+        userId: user,
+        authMethod: 'telegram',
+        ...(bot ? { clientName: f.actor.clientName } : {}),
+      });
+      return http(app.getHttpServer())
+        [method](path)
+        .set('Authorization', 'Bearer ' + token);
+    }
+    it('recognizes therapyRequestId for a pure psychologist on both new routes', async () => {
+      const card = await call(
+        'get',
+        '/therapy-requests/reminders/' +
+          f.ids.request +
+          '?route=p&assignmentRevision=1',
+      ).expect(200);
+      expect(card.body.assignmentRevision).toBe(1);
+      expect(card.body.canMarkWaiting).toBe(true);
+      await call('post', route() + '/waiting-for-client')
+        .send(await f.selection())
+        .expect(200, 'true');
+      await call(
+        'get',
+        '/therapy-requests/reminders/' +
+          f.ids.request +
+          '?route=p&assignmentRevision=1',
+        f.ids.otherUser,
+      ).expect(403);
+    });
+    it.each(['accept', 'reject', 'waiting-for-client'])(
+      'blocks missing and stale BOT input for %s',
+      async (action) => {
+        const before = await f.read();
+        await call('post', route() + '/' + action)
+          .send({})
+          .expect((res) => expect([400, 409]).toContain(res.status));
+        await call('post', route() + '/' + action)
+          .send({ ...(await f.selection()), expectedAssignmentRevision: null })
+          .expect(409);
+        expect(await f.read()).toEqual(before);
+      },
+    );
+    it.each([Role.Admin, Role.Editor])(
+      'does not let a combined %s act for another psychologist from a personal menu',
+      async (role) => {
+        await f.records.users.updateOne(
+          { _id: oid(f.ids.otherUser) },
+          { $set: { roles: [Role.Psychologist, role] } },
+        );
+        for (const action of ['accept', 'reject', 'waiting-for-client'])
+          await call('post', route() + '/' + action, f.ids.otherUser)
+            .send(await f.selection())
+            .expect(403);
+        await call('put', route(), f.ids.otherUser)
+          .send({ ...(await f.selection()), psychologist: f.ids.otherOwner })
+          .expect(403);
+      },
+    );
+    it('authorizes creator navigation and applies attention filters before X-Total-Count', async () => {
+      await call('get', '/therapy-requests/queues/attention', f.ids.admin)
+        .expect(200)
+        .expect('X-Total-Count', '1');
+      await call(
+        'get',
+        '/therapy-requests/queues/attention?accepted=true',
+        f.ids.admin,
+      ).expect(400);
+      await call(
+        'get',
+        '/therapy-requests/queues/attention?search=no-match',
+        f.ids.admin,
+      )
+        .expect(200)
+        .expect('X-Total-Count', '0');
+      await call(
+        'get',
+        '/therapy-requests/reminders/' +
+          f.ids.request +
+          '?route=m&assignmentRevision=1',
+        f.ids.admin,
+      ).expect(200);
+      await call(
+        'get',
+        '/therapy-requests/reminders/' +
+          f.ids.request +
+          '?route=m&assignmentRevision=1',
+        f.ids.editor,
+      ).expect(403);
+      await f.records.users.updateOne(
+        { _id: oid(f.ids.admin) },
+        { $set: { roles: [Role.User] } },
+      );
+      await call(
+        'get',
+        '/therapy-requests/queues/attention',
+        f.ids.admin,
+      ).expect(403);
+    });
+    it('preserves non-BOT bodyless acceptance and boolean success', async () => {
+      await call('post', route() + '/accept', f.ids.ownerUser, false).expect(
+        201,
+        'true',
+      );
+      expect((await f.read()).accepted).toBe(true);
+    });
+    it('rejects creator mass assignment and assigns the verified actor', async () => {
+      await call('post', '/therapy-requests', f.ids.admin)
+        .send({
+          name: 'Synthetic',
+          descr: 'Synthetic',
+          contacts: [],
+          createdBy: f.ids.editor,
+        })
+        .expect(400);
+      const created = await call('post', '/therapy-requests', f.ids.admin)
+        .send({ name: 'Synthetic', descr: 'Synthetic', contacts: [] })
+        .expect(201);
+      expect(created.body).not.toHaveProperty('createdBy');
+      expect(created.body).not.toHaveProperty('reminders');
+      const row = await f.records.requests.findOne({
+        _id: oid(created.body._id),
+      });
+      expect(row.createdBy).toBe(f.ids.admin);
+      expect(row.assignmentRevision).toBe(0);
+    });
+    it('enforces the original input for linked waiting and acceptance', async () => {
+      await f.seed(true);
+      const selection = {
+        owner: f.ids.owner,
+        revision: 1,
+        ...(await f.selection()),
+      };
+      const path = '/therapy-requests/linked/' + f.ids.request;
+      await call('post', path)
+        .send({ owner: f.ids.owner, revision: 1, action: 'waiting' })
+        .expect(409);
+      await call('post', path)
+        .send({ ...selection, action: 'waiting' })
+        .expect(200, 'true');
+      await call('post', path)
+        .send({ ...selection, action: 'accept' })
+        .expect(200, 'true');
+      await call('post', path)
+        .send({ ...selection, action: 'accept' })
+        .expect(200, 'true');
+      expect((await f.read()).accepted).toBe(true);
+    });
+  },
+);

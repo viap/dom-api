@@ -1,3 +1,25 @@
+import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
+import { Optional } from '@nestjs/common';
+import {
+  TherapyRequestClock,
+  assignedThrough,
+} from '@/therapy-requests/therapy-request-clock';
+import {
+  TherapyRequestRelations,
+  applicationAvailable,
+} from '@/therapy-requests/therapy-request-relations';
+import {
+  AssignmentSelection,
+  assertAssignmentAuthority,
+  assertAssignmentSelection,
+  selectedAssignmentFence,
+  assignmentView,
+  assignmentFence,
+  beginAssignment,
+  endAssignment,
+  isBotActor,
+  continuationFor,
+} from '@/therapy-requests/therapy-request-assignment';
 import {
   ConflictException,
   ForbiddenException,
@@ -153,11 +175,219 @@ export class TherapyRequestsService {
     private notificationService: NotificationsService,
     private classifierService: TherapyRequestClassifierService,
     private readonly handoffs: ApplicationHandoffService,
+    @Optional() private readonly clock?: TherapyRequestClock,
   ) {}
 
   archive() {
     requirePreparedCourseSchema();
-    return new CourseArchive(new CourseRecords(this.therapyRequestModel.db.db));
+    return new CourseArchive(
+      new CourseRecords(this.therapyRequestModel.db.db),
+      () => this.now(),
+    );
+  }
+
+  private now() {
+    return this.clock?.now() ?? new Date();
+  }
+  private get relations() {
+    return new TherapyRequestRelations(this.therapyRequestModel.db.db);
+  }
+  private async ordinary(id: string) {
+    const row = await this.relations.read(id);
+    if (!row) throw new NotFoundException();
+    if ((await this.relations.require(row)).kind !== 'ordinary')
+      throw new ConflictException({ code: 'use_website_handoff' });
+    return row;
+  }
+  private async decisionView(id: string, actor: RequestActor) {
+    if (!isBotActor(actor)) return {};
+    const row = await this.relations.read(id);
+    if (!row) throw new NotFoundException();
+    const relation = await this.relations.require(row);
+    const own =
+      actor.roles.includes(Role.Psychologist) &&
+      actor.owner === rawId(row.psychologist);
+    const available =
+      relation.kind === 'ordinary' ||
+      (relation.kind === 'linked' &&
+        applicationAvailable(relation.application));
+    return {
+      ...assignmentView(row),
+      canMarkWaiting:
+        own &&
+        available &&
+        !row.accepted &&
+        !row.acceptancePending &&
+        row.status !== 'archived' &&
+        !row.waitingForClientAt,
+      ...(row.acceptancePending
+        ? { acceptanceContinuation: continuationFor(row) }
+        : {}),
+    };
+  }
+
+  async markWaiting(
+    id: string,
+    actor: CourseActor,
+    selection: AssignmentSelection,
+  ) {
+    assertAssignmentAuthority(actor, selection, 'waiting');
+    const row = await this.ordinary(id);
+    assertAssignmentSelection(row, selection);
+    if (row.waitingForClientAt) return true;
+    const updated = await this.therapyRequestModel.db
+      .collection('therapyrequests')
+      .updateOne(
+        {
+          _id: row._id,
+          ...selectedAssignmentFence(row),
+          waitingForClientAt: null,
+        },
+        { $set: { waitingForClientAt: this.now() } },
+      );
+    if (!updated.matchedCount) {
+      const current = await this.ordinary(id);
+      assertAssignmentSelection(current, selection);
+      if (!current.waitingForClientAt)
+        conflict(TherapyReminderError.AssignmentStale, id);
+    }
+    return true;
+  }
+
+  async attention(
+    actor: RequestActor,
+    query: { search?: string; limit: number; offset: number },
+  ) {
+    if (
+      !isBotActor(actor) ||
+      !actor.roles.some((role) => role === Role.Admin || role === Role.Editor)
+    )
+      throw new ForbiddenException();
+    const records = new CourseRecords(this.therapyRequestModel.db.db);
+    const cursor = records.requests
+      .find({
+        assignedAt: {
+          $type: 'date',
+          $lte: assignedThrough(this.now(), 'attention'),
+        },
+        accepted: { $ne: true },
+        acceptancePending: { $ne: true },
+        acceptance: null,
+        legacyHandoffAcceptance: null,
+        status: { $ne: 'archived' },
+        psychologist: { $ne: null },
+      })
+      .sort({ assignedAt: 1, _id: 1 })
+      .batchSize(100);
+    let total = 0;
+    const rows = [];
+    let batch = [];
+    const visit = async () => {
+      const relations = await this.relations.classifyMany(batch);
+      const counts = await records.listLinkCounts(
+        batch.map((r) => String(r._id)),
+        [],
+        batch.map((r) => String(r._id)),
+      );
+      for (const row of batch) {
+        const relation = relations.get(String(row._id));
+        if (
+          relation.kind === 'conflict' ||
+          (relation.kind === 'linked' &&
+            (!actor.roles.includes(Role.Admin) ||
+              !applicationAvailable(relation.application) ||
+              relation.application.handoff.state !== 'awaiting'))
+        )
+          continue;
+        if (
+          counts.requestCase(
+            String(row._id),
+            rawId(row.clientEntryId),
+            rawId(row.psychologist),
+            false,
+          )
+        )
+          continue;
+        if (
+          query.search &&
+          !String(row.name ?? '')
+            .toLocaleLowerCase()
+            .includes(query.search.toLocaleLowerCase())
+        )
+          continue;
+        if (total >= query.offset && rows.length < query.limit)
+          rows.push({
+            ...botRequestRow(row),
+            ...assignmentView(row),
+            ...readOnlyBotSelection(botRequestRow(row), row.courseRevision),
+            canMarkWaiting: false,
+          });
+        total++;
+      }
+      batch = [];
+    };
+    try {
+      for await (const row of cursor) {
+        batch.push(row);
+        if (batch.length === 100) await visit();
+      }
+      if (batch.length) await visit();
+    } finally {
+      await cursor.close();
+    }
+    return { rows, total };
+  }
+
+  async reminderCard(
+    id: string,
+    actor: RequestActor,
+    query: { route: 'p' | 'm'; assignmentRevision: number },
+  ) {
+    if (!isBotActor(actor)) throw new ForbiddenException();
+    const row = await this.relations.read(id);
+    if (
+      !row ||
+      row.assignmentRevision !== query.assignmentRevision ||
+      row.accepted === true ||
+      row.acceptancePending ||
+      row.acceptance ||
+      row.legacyHandoffAcceptance ||
+      row.status === 'archived' ||
+      !rawId(row.psychologist)
+    )
+      throw new NotFoundException();
+    const relation = await this.relations.require(row);
+    if (
+      relation.kind === 'linked' &&
+      (!applicationAvailable(relation.application) ||
+        relation.application.handoff.state !== 'awaiting')
+    )
+      throw new NotFoundException();
+    if (query.route === 'm') {
+      if (
+        rawId(row.createdBy) !== actor.userId ||
+        !actor.roles.some(
+          (r) =>
+            r === Role.Admin ||
+            (r === Role.Editor && relation.kind === 'ordinary'),
+        ) ||
+        !(row.assignedAt instanceof Date) ||
+        row.assignedAt > assignedThrough(this.now(), 'attention')
+      )
+        throw new ForbiddenException();
+      return this.detail(id, actor);
+    }
+    if (
+      !actor.roles.includes(Role.Psychologist) ||
+      actor.owner !== rawId(row.psychologist)
+    )
+      throw new ForbiddenException();
+    return relation.kind === 'linked'
+      ? this.linkedDetail(id, actor, {
+          owner: actor.owner,
+          revision: row.websiteHandoff.revision,
+        })
+      : this.detail(id, actor);
   }
 
   async detail(id: string, actor: RequestActor) {
@@ -194,6 +424,7 @@ export class TherapyRequestsService {
     if (!doc) throw new NotFoundException();
     const base = {
       ...doc.toObject(),
+      ...(await this.decisionView(id, actor)),
       ...(ordinary && {
         accepted: ordinary.accepted,
         name: ordinary.name,
@@ -237,6 +468,23 @@ export class TherapyRequestsService {
     }
   }
 
+  private async linkedPsychologist(owner: string | null) {
+    if (!owner) return null;
+    const profile = await this.therapyRequestModel.db
+      .collection('psychologists')
+      .findOne({ _id: oid(owner) }, { projection: { user: 1 } });
+    const userId = rawId(profile?.user);
+    const user =
+      userId &&
+      (await this.therapyRequestModel.db
+        .collection('users')
+        .findOne({ _id: oid(userId) }, { projection: { name: 1 } }));
+    return {
+      _id: owner,
+      ...(typeof user?.name === 'string' ? { user: { name: user.name } } : {}),
+    };
+  }
+
   private async botAdminLinkedDetail(
     request: mongo.WithId<mongo.Document>,
     actor: CourseActor,
@@ -244,6 +492,10 @@ export class TherapyRequestsService {
     const row = botRequestRow(request);
     const base = {
       ...row,
+      ...assignmentView(request),
+      psychologist: await this.linkedPsychologist(
+        row.psychologist?._id ?? null,
+      ),
       updatedAt: request.updatedAt,
       descr: request.descr,
       contacts: request.contacts ?? [],
@@ -264,6 +516,26 @@ export class TherapyRequestsService {
       )
         return restricted;
       throw error;
+    }
+    if (request.status === 'archived' && !row.accepted) {
+      const permission = await this.handoffs.restorePermission(request, actor);
+      if (permission)
+        return {
+          ...base,
+          ...(await this.archive().detail({ requestId: row._id }, actor)),
+          allowedActions: ['restore'],
+          linkedRestore: permission,
+        };
+    }
+    if (
+      request.lastTransition?.operationId &&
+      request.lastTransition.action === 'restore'
+    ) {
+      return {
+        ...base,
+        ...readOnlyBotSelection(row, request.courseRevision),
+        restoreReceipt: this.handoffs.restoreReceipt(request),
+      };
     }
     if (row.accepted && request.websiteHandoff?.state !== 'accepted')
       return restricted;
@@ -349,17 +621,34 @@ export class TherapyRequestsService {
       consultationFormat: request.handoffSnapshot.consultationFormat,
       accepted,
       handoffSelection: selection,
+      psychologist: await this.linkedPsychologist(selection.owner),
+      ...assignmentView(request),
+      canMarkWaiting:
+        !pending &&
+        !accepted &&
+        status !== 'archived' &&
+        applicationAvailable(application) &&
+        !request.waitingForClientAt,
+      ...(pending
+        ? {
+            acceptanceContinuation: continuationFor(
+              request,
+              application.reservation ?? request.acceptance,
+            ),
+          }
+        : {}),
     };
   }
 
   async linkedMutation(
     id: string,
     actor: CourseActor,
-    command: LinkedRequestSelection & {
-      action: 'accept' | 'decline' | 'redirect';
-      target?: string;
-      choice?: AcceptTherapyRequestDto;
-    },
+    command: LinkedRequestSelection &
+      AcceptTherapyRequestDto & {
+        action: 'accept' | 'decline' | 'redirect' | 'waiting';
+        target?: string;
+        choice?: AcceptTherapyRequestDto;
+      },
   ) {
     const request = await this.handoffs.linkedRequest(id);
     if (!request) throw new NotFoundException();
@@ -370,6 +659,32 @@ export class TherapyRequestsService {
       command,
       command.target,
       command.choice,
+      command,
+    );
+  }
+
+  async restore(
+    id: string,
+    actor: RequestActor,
+    command: {
+      expectedVersion: string;
+      operationId?: string;
+      targetOwner?: string | null;
+    },
+  ) {
+    const request = await this.relations.read(id);
+    if (!request) throw new NotFoundException();
+    if (
+      request.sourceApplicationId instanceof Types.ObjectId &&
+      request.accepted !== true
+    )
+      return this.handoffs.restoreSystemArchive(id, actor, command);
+    await this.relations.require(request);
+    return this.archive().transition(
+      { requestId: id },
+      actor,
+      'restore',
+      command,
     );
   }
 
@@ -536,6 +851,7 @@ export class TherapyRequestsService {
   private async botAdminList(
     archived: boolean,
     filters: TherapyRequestFilters,
+    actor: RequestActor,
   ) {
     const { accepted } = safeFindParams(filters);
     // Query equality also matches arrays containing true. Expression equality
@@ -558,8 +874,12 @@ export class TherapyRequestsService {
             psychologist: 1,
             clientEntryId: 1,
             courseRevision: 1,
+            assignmentRevision: 1,
+            assignedAt: 1,
+            waitingForClientAt: 1,
             acceptancePending: 1,
             sourceApplicationId: 1,
+            ...(archived ? { history: 1, handoffHistory: 1 } : {}),
             'websiteHandoff.state': 1,
             'websiteHandoff.revision': 1,
           },
@@ -569,43 +889,74 @@ export class TherapyRequestsService {
     if (isLegacyCourseSchema())
       return requests.map((request) => ({
         ...botRequestRow(request),
+        ...assignmentView(request),
         allowedActions: [],
       }));
-    const [currentPairs, courseCase] = await Promise.all([
+    const [currentPairs, courseCase, relations] = await Promise.all([
       this.currentBotPairs(records, requests),
       this.botCourseCases(records, requests),
+      this.relations.classifyMany(requests),
     ]);
-    return requests.map((request) => {
-      const row = botRequestRow(request);
-      const linked = request.sourceApplicationId instanceof Types.ObjectId;
-      const owner = row.psychologist?._id ?? null;
-      if (linked && !currentPairs.has(row._id))
-        return { ...row, allowedActions: [] };
-      if (request.acceptancePending)
+    return Promise.all(
+      requests.map(async (request) => {
+        const row = { ...botRequestRow(request), ...assignmentView(request) };
+        // The list stays readable. Only the guarded detail explains a broken link.
+        if (relations.get(String(request._id))?.kind === 'conflict')
+          return { ...row, allowedActions: [] };
+        const linked = request.sourceApplicationId instanceof Types.ObjectId;
+        const owner = row.psychologist?._id ?? null;
+        if (linked && !currentPairs.has(row._id)) {
+          if (archived) {
+            try {
+              const permission = await this.handoffs.restorePermission(
+                request,
+                actor,
+              );
+              if (permission)
+                return {
+                  ...row,
+                  allowedActions: ['restore'],
+                  expectedVersion: permission.expectedVersion,
+                  linkedRestore: permission,
+                };
+            } catch (error) {
+              if (
+                !(
+                  error instanceof ConflictException ||
+                  error instanceof NotFoundException
+                )
+              )
+                throw error;
+            }
+          }
+          return { ...row, allowedActions: [] };
+        }
+        if (request.acceptancePending)
+          return {
+            ...row,
+            acceptancePending: true,
+            allowedActions: ['continueAcceptance'],
+          };
+        const broken = courseCase(request, row);
+        if (broken)
+          return {
+            ...row,
+            ...(!linked && { caseCode: broken }),
+            allowedActions: [],
+          };
         return {
           ...row,
-          acceptancePending: true,
-          allowedActions: ['continueAcceptance'],
+          allowedActions: [archived ? 'restore' : 'archive'],
+          expectedVersion: courseVersion(
+            row.accepted ? 'pair' : 'pending',
+            owner,
+            row._id,
+            row.clientEntryId,
+            request.courseRevision,
+          ),
         };
-      const broken = courseCase(request, row);
-      if (broken)
-        return {
-          ...row,
-          ...(!linked && { caseCode: broken }),
-          allowedActions: [],
-        };
-      return {
-        ...row,
-        allowedActions: [archived ? 'restore' : 'archive'],
-        expectedVersion: courseVersion(
-          row.accepted ? 'pair' : 'pending',
-          owner,
-          row._id,
-          row.clientEntryId,
-          request.courseRevision,
-        ),
-      };
-    });
+      }),
+    );
   }
 
   async list(
@@ -618,7 +969,7 @@ export class TherapyRequestsService {
     const legacy = isLegacyCourseSchema();
     if (legacy && archived) return [];
     if (!owner && isBotAdmin(actor))
-      return this.botAdminList(archived, filters);
+      return this.botAdminList(archived, filters, actor);
     const params = legacy
       ? filters
       : { ...filters, status: archived ? 'archived' : 'open' };
@@ -628,11 +979,21 @@ export class TherapyRequestsService {
     const websiteLinks = await this.handoffs.linkedRequests(
       unfiltered.map((doc) => String(doc._id)),
     );
+    const rawRelations = isBotActor(actor)
+      ? await this.relations.classifyMany(
+          await new CourseRecords(this.therapyRequestModel.db.db).requests
+            .find({
+              _id: { $in: unfiltered.map((doc) => oid(String(doc._id))) },
+            })
+            .toArray(),
+        )
+      : undefined;
     const linked = new Map<string, LinkedRequestSelection>();
     const docs = (
       await Promise.all(
         unfiltered.map(async (doc) => {
           const id = String(doc._id);
+          if (rawRelations?.get(id)?.kind === 'conflict') return null;
           const request = websiteLinks.get(id);
           if (!request) return doc;
           const personal = !!owner && actor.owner === owner;
@@ -704,9 +1065,26 @@ export class TherapyRequestsService {
         .filter((d) => !d.accepted && !d.acceptancePending)
         .map((d) => rawId(d._id)),
     );
+    const decisions = isBotActor(actor)
+      ? new Map(
+          await Promise.all(
+            docs.map(
+              async (doc) =>
+                [
+                  String(doc._id),
+                  await this.decisionView(String(doc._id), actor),
+                ] as const,
+            ),
+          ),
+        )
+      : new Map();
     return docs.map((doc) => {
       const selection = linked.get(String(doc._id));
-      if (selection) return menuRow(doc, selection);
+      if (selection)
+        return {
+          ...menuRow(doc, selection),
+          ...decisions.get(String(doc._id)),
+        };
       const row = doc.toObject(),
         psychologist = rawId(doc.psychologist?._id);
       const broken = doc.acceptancePending
@@ -723,6 +1101,7 @@ export class TherapyRequestsService {
         !broken && mayManage(actor, psychologist, doc.accepted, false);
       return {
         ...row,
+        ...decisions.get(String(doc._id)),
         ...(broken ? { caseCode: broken } : {}),
         status: archived ? 'archived' : doc.accepted ? 'accepted' : 'pending',
         allowedActions: doc.acceptancePending
@@ -885,6 +1264,7 @@ export class TherapyRequestsService {
 
   async create(
     createData: CreateTherapyRequestDto,
+    createdBy?: string,
   ): Promise<TherapyRequestDocument> {
     let psychologist: PsychologistDocument | undefined = undefined;
     if (createData.psychologist) {
@@ -902,6 +1282,10 @@ export class TherapyRequestsService {
     const therapyRequest = await (
       await this.therapyRequestModel.create({
         ...createData,
+        ...(createdBy ? { createdBy } : {}),
+        ...(createData.psychologist
+          ? beginAssignment({}, this.now()).$set
+          : { assignmentRevision: 0 }),
         ...this.mergeCreateAnalyticsOverrides(
           this.classifySafely({
             ...createData,
@@ -959,6 +1343,33 @@ export class TherapyRequestsService {
       throw new ConflictException({ code: 'use_website_handoff' });
     }
 
+    const raw = await this.ordinary(validId);
+    const {
+      expectedAssignmentRevision,
+      expectedCourseVersion,
+      expectedOwner,
+      context,
+      ...patch
+    } = updateData;
+    const selection = Object.prototype.hasOwnProperty.call(
+      updateData,
+      'expectedAssignmentRevision',
+    )
+      ? ({
+          expectedAssignmentRevision,
+          expectedCourseVersion,
+          expectedOwner,
+          context,
+        } as AssignmentSelection)
+      : undefined;
+    if (selection) assertAssignmentSelection(raw, selection);
+    updateData = patch;
+    const changedOwner =
+      !!updateData.psychologist &&
+      updateData.psychologist !== rawId(raw.psychologist);
+    const assignment = changedOwner
+      ? beginAssignment(raw, this.now())
+      : { $set: {}, $unset: {} };
     const existingRequest = await this.getById(validId);
     const shouldReclassify =
       !!existingRequest &&
@@ -992,6 +1403,7 @@ export class TherapyRequestsService {
       .findOneAndUpdate(
         {
           _id: validId,
+          ...selectedAssignmentFence(raw),
           acceptancePending: { $ne: true },
           status: { $ne: 'archived' },
           ...(updateData.psychologist
@@ -1002,12 +1414,13 @@ export class TherapyRequestsService {
             : {}),
         },
         {
-          $set: { ...updateData, ...analyticsPatch },
+          $set: { ...updateData, ...analyticsPatch, ...assignment.$set },
+          $unset: {
+            ...assignment.$unset,
+            ...(!legacy && changedOwner ? { lastTransition: 1 } : {}),
+          },
           ...(!legacy
             ? {
-                ...(updateData.psychologist
-                  ? { $unset: { lastTransition: 1 } }
-                  : {}),
                 $inc: { courseRevision: 1 },
               }
             : {}),
@@ -1017,11 +1430,12 @@ export class TherapyRequestsService {
       .exec();
 
     if (!updated) {
+      if (selection) conflict(TherapyReminderError.AssignmentStale, validId);
       await this.checkMutationConflict(validId, ownPsychologistId);
       return null;
     }
 
-    if (updateData.psychologist) {
+    if (changedOwner) {
       const psychologist = await this.psychologistService.getById(
         updateData.psychologist,
       );
@@ -1129,22 +1543,42 @@ export class TherapyRequestsService {
         code: 'handoff_selection_required',
       });
     }
+    await this.ordinary(therapyRequestId);
     if (isLegacyCourseSchema()) {
-      if (choice) requirePreparedCourseSchema();
-      return this.acceptLegacyRequest(therapyRequestId, psychologistId);
+      if (choice?.mode || choice?.continuation) requirePreparedCourseSchema();
+      return this.acceptLegacyRequest(
+        therapyRequestId,
+        psychologistId,
+        choice as AssignmentSelection,
+      );
     }
     return new RequestAcceptance(
       new CourseRecords(this.therapyRequestModel.db.db),
+      () => this.now(),
     ).accept(therapyRequestId, psychologistId, choice);
   }
 
-  private async acceptLegacyRequest(id: string, psychologistId?: string) {
+  private async acceptLegacyRequest(
+    id: string,
+    psychologistId?: string,
+    selection?: AssignmentSelection,
+  ) {
     const validId = validateObjectId(id);
     if (!validId) return false;
+    const raw = await this.ordinary(validId);
+    if (
+      selection &&
+      Object.prototype.hasOwnProperty.call(
+        selection,
+        'expectedAssignmentRevision',
+      )
+    )
+      assertAssignmentSelection(raw, selection);
     const claimed = await this.therapyRequestModel
       .findOneAndUpdate(
         {
           _id: validId,
+          ...selectedAssignmentFence(raw),
           sourceApplicationId: null,
           accepted: { $ne: true },
           psychologist: psychologistId
@@ -1183,6 +1617,13 @@ export class TherapyRequestsService {
           request,
         );
       }
+      if (saved)
+        await this.therapyRequestModel.db
+          .collection('therapyrequests')
+          .updateOne(
+            { _id: raw._id, ...assignmentFence(raw), accepted: true },
+            endAssignment(raw),
+          );
       return saved;
     } finally {
       if (!saved)
@@ -1197,6 +1638,7 @@ export class TherapyRequestsService {
   async rejectRequest(
     therapyRequestId: string,
     ownPsychologistId?: string,
+    selection?: AssignmentSelection,
   ): Promise<boolean> {
     const validId = validateObjectId(therapyRequestId);
     if (!validId) {
@@ -1209,11 +1651,15 @@ export class TherapyRequestsService {
       });
     }
 
+    const raw = await this.ordinary(validId);
+    if (selection) assertAssignmentSelection(raw, selection);
+    const ending = endAssignment(raw);
     const legacy = isLegacyCourseSchema();
     const rejected = await this.therapyRequestModel
       .findOneAndUpdate(
         {
           _id: validId,
+          ...selectedAssignmentFence(raw),
           sourceApplicationId: null,
           accepted: { $ne: true },
           ...(!legacy
@@ -1227,14 +1673,17 @@ export class TherapyRequestsService {
             : {}),
         },
         legacy
-          ? { $unset: { psychologist: 1 } }
+          ? { $set: ending.$set, $unset: { psychologist: 1, ...ending.$unset } }
           : {
-              $unset: { psychologist: 1, lastTransition: 1 },
+              $set: ending.$set,
+              $unset: { psychologist: 1, lastTransition: 1, ...ending.$unset },
               $inc: { courseRevision: 1 },
             },
       )
       .exec();
 
+    if (!rejected && selection)
+      conflict(TherapyReminderError.AssignmentStale, validId);
     if (!rejected && !legacy)
       await this.checkMutationConflict(validId, ownPsychologistId);
     return !!rejected;
@@ -1282,10 +1731,15 @@ export class TherapyRequestsService {
         throw new ForbiddenException();
       return this.handoffs.mutateLinked(linked, actor, 'delete');
     }
+    const row = await this.ordinary(validId);
     if (isLegacyCourseSchema()) await this.checkLegacyRequestLinks(validId);
+    else
+      await new CourseRecords(this.therapyRequestModel.db.db).checkPending(row);
     const removed = await this.therapyRequestModel.findOneAndDelete({
       _id: validId,
-      acceptancePending: { $ne: true },
+      ...selectedAssignmentFence(row),
+      acceptance: null,
+      legacyHandoffAcceptance: null,
       status: { $ne: 'archived' },
       clientEntryId: null,
       accepted: { $ne: true },

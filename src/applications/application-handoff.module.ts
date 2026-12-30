@@ -1,3 +1,5 @@
+import { TherapyRequestRemindersService } from '@/therapy-requests/therapy-request-reminders.service';
+import { TherapyRequestClock } from '@/therapy-requests/therapy-request-clock';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { UsersModule } from '@/users/users.module';
@@ -27,7 +29,17 @@ import {
     UsersModule,
     PsychologistsModule,
   ],
-  providers: [ApplicationHandoffService, ApplicationAssignmentDeliveryService],
-  exports: [ApplicationHandoffService, ApplicationAssignmentDeliveryService],
+  providers: [
+    TherapyRequestRemindersService,
+    TherapyRequestClock,
+    ApplicationHandoffService,
+    ApplicationAssignmentDeliveryService,
+  ],
+  exports: [
+    TherapyRequestRemindersService,
+    TherapyRequestClock,
+    ApplicationHandoffService,
+    ApplicationAssignmentDeliveryService,
+  ],
 })
 export class ApplicationHandoffModule {}

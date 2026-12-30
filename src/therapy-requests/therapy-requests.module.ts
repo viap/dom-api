@@ -1,3 +1,4 @@
+import { TherapyRequestsGuard } from '@/therapy-requests/therapy-requests.guard';
 import { Module } from '@nestjs/common';
 import { TherapyRequestsController } from './therapy-requests.controller';
 import { TherapyRequestsService as TherapyRequestsService } from './therapy-requests.service';
@@ -45,6 +46,7 @@ import { ApplicationHandoffModule } from '@/applications/application-handoff.mod
   ],
   controllers: [TherapyRequestsController, TherapyRequestAnalyticsController],
   providers: [
+    TherapyRequestsGuard,
     TherapyRequestsService,
     TherapyRequestClassifierService,
     TherapyRequestAnalyticsService,

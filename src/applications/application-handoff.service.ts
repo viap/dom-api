@@ -1,3 +1,28 @@
+import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
+import { validReminderHistory } from '@/therapy-requests/therapy-reminder-delivery';
+import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
+import { Optional } from '@nestjs/common';
+import { TherapyRequestClock } from '@/therapy-requests/therapy-request-clock';
+import {
+  TherapyRequestRelations,
+  applicationAvailable,
+} from '@/therapy-requests/therapy-request-relations';
+import {
+  AssignmentSelection,
+  SystemArchiveReason,
+  assertAssignmentAuthority,
+  assertAssignmentSelection,
+  assertContinuation,
+  sameSelection,
+  selectedAssignmentFence,
+  assignmentFence,
+  beginAssignment,
+  endAssignment,
+  originalCreator,
+  requestVersion,
+  isSystemArchivedRequest,
+  isBotActor,
+} from '@/therapy-requests/therapy-request-assignment';
 import {
   BadRequestException,
   ConflictException,
@@ -30,7 +55,7 @@ import {
   withLegacyRosterWrite,
 } from '@/psychologists/course-runtime';
 import { DEFAULT_TIMEZONE } from '@/common/const/timezone';
-import { CourseActor } from '@/psychologists/course-archive';
+import { CourseActor, CourseArchive } from '@/psychologists/course-archive';
 import { RequestAcceptance } from '@/therapy-requests/request-acceptance';
 import { AcceptTherapyRequestDto } from '@/therapy-requests/dto/accept-therapy-request.dto';
 import { validateObjectId } from '@/common/utils/mongo-sanitizer';
@@ -110,9 +135,14 @@ export class ApplicationHandoffService
     private readonly users: UsersService,
     private readonly psychologists: PsychologistsService,
     config: ConfigService,
+    @Optional() private readonly clock?: TherapyRequestClock,
   ) {
     this.enabled =
       config.get<string>('APPLICATION_ASSIGNMENTS_ENABLED') === 'true';
+  }
+
+  private now() {
+    return this.clock?.now() ?? new Date();
   }
 
   onApplicationBootstrap() {
@@ -299,7 +329,14 @@ export class ApplicationHandoffService
         ),
       };
       return previous.requestId
-        ? { reservation: this.changeReservation(previous, next, actorId, now) }
+        ? {
+            reservation: await this.changeReservation(
+              previous,
+              next,
+              actorId,
+              now,
+            ),
+          }
         : { handoff: next };
     }
     if (intent?.action === 'cancel' && previous.state !== 'planned') {
@@ -338,19 +375,34 @@ export class ApplicationHandoffService
         requestId: previous.requestId,
       };
       return {
-        reservation: this.changeReservation(previous, next, actorId, now),
+        reservation: await this.changeReservation(previous, next, actorId, now),
       };
     }
     return {};
   }
 
-  private changeReservation(
+  private async changeReservation(
     previous: ApplicationHandoff,
     next: ApplicationHandoff,
     actorId: string,
     at: Date,
-  ): HandoffReservation {
+  ): Promise<HandoffReservation> {
+    const row = await this.records.requests.findOne({
+      _id: oid(previous.requestId),
+    });
+    if (!row) throw new ConflictException({ code: 'handoff_changed' });
+    await new TherapyRequestRelations(this.records.db).require(row);
+    const restoreArchived =
+      isSystemArchivedRequest(row) && !!next.psychologistId;
+    if (
+      row.acceptancePending ||
+      row.accepted ||
+      (row.status === 'archived' && !isSystemArchivedRequest(row))
+    )
+      throw new ConflictException({ code: 'handoff_changed' });
     return {
+      requestGuard: selectedAssignmentFence(row),
+      restoreArchived,
       id: randomUUID(),
       kind: 'change',
       previous,
@@ -388,8 +440,8 @@ export class ApplicationHandoffService
     }
   }
 
-  async processDue(now = new Date()) {
-    const due = await this.applications
+  async processDue(now = this.now()) {
+    const cursor = this.applications
       .find({
         ...publishedApplication(),
         $or: [
@@ -403,25 +455,25 @@ export class ApplicationHandoffService
           },
         ],
       })
-      .sort({ 'handoff.notice.dueAt': 1 })
-      .limit(100)
+      .sort({ _id: 1 })
       .lean()
-      .exec();
-    await Promise.all(
-      due.map(async (row) => {
+      .cursor({ batchSize: 100 });
+    try {
+      for await (const row of cursor) {
+        if (this.shutdownStarted) break;
         const application = row as unknown as ApplicationRow;
         try {
           const current = application.reservation
             ? application
             : await this.reserveCreation(application, now);
           if (current?.reservation) await this.finish(current);
-        } catch (error) {
-          this.logger.warn(
-            `Application handoff ${application._id}: ${(error as Error).name}`,
-          );
+        } catch {
+          this.logger.warn('handoff_recovery_failed');
         }
-      }),
-    );
+      }
+    } finally {
+      await cursor.close();
+    }
   }
 
   private async reserveCreation(application: ApplicationRow, now: Date) {
@@ -495,13 +547,22 @@ export class ApplicationHandoffService
   async changeApplication(
     application: ApplicationRow,
     patch: Record<string, unknown>,
+    hiddenArchive = false,
   ) {
     return (await this.applications
       .findOneAndUpdate(
         {
           _id: application._id,
           editRevision: application.editRevision ?? null,
-          ...inboxApplication(),
+          ...(hiddenArchive
+            ? {
+                ...publishedApplication(),
+                trash: application.trash,
+                'handoff.state': 'revoked',
+                'handoff.psychologistId': null,
+                'handoff.revision': application.handoff.revision,
+              }
+            : inboxApplication()),
           ...unownedApplication(),
           visibilityRevision: application.visibilityRevision ?? null,
         },
@@ -554,6 +615,7 @@ export class ApplicationHandoffService
       actorId: reservation.actorId,
       at: reservation.at,
       revision: next.revision,
+      operationId: reservation.id,
     };
     if (reservation.kind === 'create') {
       await this.assertIndexReady();
@@ -580,6 +642,8 @@ export class ApplicationHandoffService
           $setOnInsert: {
             _id: oid(reservation.requestId),
             ...identity,
+            ...(reservation.actorId ? { createdBy: reservation.actorId } : {}),
+            ...beginAssignment({}, reservation.at).$set,
             name: snapshot.name,
             ...(snapshot.description ? { descr: snapshot.description } : {}),
             contacts,
@@ -601,9 +665,110 @@ export class ApplicationHandoffService
       if (String(inserted?._id) !== reservation.requestId) {
         throw new ConflictException('Unexpected linked request identity');
       }
+    } else if (reservation.kind === 'reminder_initialize') {
+      const row = await requests.findOne({ _id: fence._id });
+      if (!row) throw new ConflictException({ code: 'handoff_changed' });
+      if (!Object.prototype.hasOwnProperty.call(row, 'assignmentRevision')) {
+        await new TherapyRequestRelations(this.records.db).require(row);
+        await this.records.checkPending(row);
+        const assignment = reservation.assignedAt
+          ? beginAssignment(row, reservation.assignedAt)
+          : endAssignment(row);
+        const creator = originalCreator(row);
+        const result = await requests.updateOne(
+          {
+            ...fence,
+            ...reservation.requestGuard,
+            assignmentRevision: { $exists: false },
+          },
+          {
+            $set: {
+              ...assignment.$set,
+              ...(!row.createdBy && creator ? { createdBy: creator } : {}),
+            },
+          },
+        );
+        if (!result.matchedCount)
+          throw new ConflictException({
+            code: TherapyReminderError.AssignmentStale,
+          });
+      }
+    } else if (reservation.kind === 'waiting') {
+      const row = await requests.findOne({ _id: fence._id });
+      if (!row) throw new ConflictException({ code: 'handoff_changed' });
+      await new TherapyRequestRelations(this.records.db).require(row);
+      const result = await requests.updateOne(
+        {
+          ...fence,
+          ...reservation.requestGuard,
+          accepted: { $ne: true },
+          acceptancePending: { $ne: true },
+          status: { $ne: 'archived' },
+        },
+        {
+          $set: {
+            waitingForClientAt: row.waitingForClientAt ?? reservation.at,
+          },
+        },
+      );
+      if (!result.matchedCount)
+        throw new ConflictException({
+          code: TherapyReminderError.AssignmentStale,
+        });
+    } else if (
+      reservation.kind === 'system_archive' ||
+      reservation.kind === 'system_restore'
+    ) {
+      await this.commitSystemTransition(
+        application,
+        reservation,
+        fence,
+        history,
+      );
     } else if (reservation.kind === 'delete') {
+      const row = await requests.findOne({ _id: fence._id });
+      if (row && !next.deletedRequest) {
+        await new TherapyRequestRelations(this.records.db).require(row);
+        await this.records.checkPending(row);
+        const attempts = await this.records.db
+          .collection('applicationassignmentdeliveries')
+          .find({
+            applicationId: String(application._id),
+            channel: reminderCapability,
+            requestId: reservation.requestId,
+          })
+          .toArray();
+        const deliveries = [];
+        for (const attempt of attempts) {
+          if (!attempt.grantedAt) continue;
+          if (!(await validReminderHistory(this.records.db, attempt)))
+            throw new ConflictException({
+              code: TherapyReminderError.HistoryInvalid,
+            });
+          deliveries.push({
+            claimId: String(attempt._id),
+            handoffRevision: attempt.parts[0].revision,
+            assignmentRevision: attempt.assignmentRevision,
+          });
+        }
+        const proof = { requestId: reservation.requestId, deliveries };
+        const saved = await this.applications
+          .updateOne(
+            { _id: application._id, 'reservation.id': reservation.id },
+            { $set: { 'reservation.next.deletedRequest': proof } },
+          )
+          .exec();
+        if (!saved.matchedCount)
+          throw new ConflictException({ code: 'handoff_changed' });
+        next.deletedRequest = proof;
+      }
+      if (!row && !next.deletedRequest)
+        throw new ConflictException({
+          code: TherapyReminderError.HistoryInvalid,
+        });
       await requests.deleteOne({
         ...fence,
+        ...reservation.requestGuard,
         accepted: { $ne: true },
         acceptancePending: { $ne: true },
         clientEntryId: null,
@@ -615,35 +780,69 @@ export class ApplicationHandoffService
       await this.completeAcceptance(application, reservation, fence, history);
     } else {
       const legacy = isLegacyCourseSchema();
-      const result = await requests.updateOne(
-        {
-          ...fence,
-          accepted: { $ne: true },
-          acceptancePending: { $ne: true },
-          status: { $ne: 'archived' },
-        },
-        {
-          $set: {
-            websiteHandoff: { revision: next.revision, state: next.state },
-            updatedAt: reservation.at,
-            ...(next.psychologistId
-              ? { psychologist: oid(next.psychologistId) }
-              : {}),
-          },
-          $unset: {
-            ...(!legacy ? { lastTransition: '' } : {}),
-            ...(!next.psychologistId ? { psychologist: '' } : {}),
-          },
-          ...(!legacy ? { $inc: { courseRevision: 1 } } : {}),
-          $push: { handoffHistory: history } as mongo.Document,
-        },
+      const row = await requests.findOne({ _id: fence._id });
+      const applied = row?.handoffHistory?.some(
+        (event: mongo.Document) => event.operationId === reservation.id,
       );
+      if (!applied && row)
+        await new TherapyRequestRelations(this.records.db).require(row);
+      const assignment = next.psychologistId
+        ? beginAssignment(row ?? {}, reservation.at)
+        : endAssignment(row ?? {});
+      const restored =
+        reservation.restoreArchived && row?.status === 'archived';
+      const result = applied
+        ? { matchedCount: 1 }
+        : await requests.updateOne(
+            {
+              ...fence,
+              ...reservation.requestGuard,
+              accepted: { $ne: true },
+              acceptancePending: { $ne: true },
+              status: isSystemArchivedRequest(row ?? {})
+                ? 'archived'
+                : { $ne: 'archived' },
+            },
+            {
+              $set: {
+                ...assignment.$set,
+                ...(restored
+                  ? { status: 'pending', transitionedAt: reservation.at }
+                  : {}),
+                websiteHandoff: { revision: next.revision, state: next.state },
+                updatedAt: reservation.at,
+                ...(next.psychologistId
+                  ? { psychologist: oid(next.psychologistId) }
+                  : {}),
+              },
+              $unset: {
+                ...assignment.$unset,
+                ...(!legacy ? { lastTransition: '' } : {}),
+                ...(!next.psychologistId ? { psychologist: '' } : {}),
+              },
+              ...(!legacy ? { $inc: { courseRevision: 1 } } : {}),
+              $push: {
+                handoffHistory: history,
+                ...(restored
+                  ? {
+                      history: {
+                        action: 'restore',
+                        at: reservation.at,
+                        by: reservation.actorId,
+                        inputVersion: requestVersion(row),
+                      },
+                    }
+                  : {}),
+              } as mongo.Document,
+            },
+          );
       if (
         !result.matchedCount &&
         !(await requests.findOne({
           _id: fence._id,
           sourceApplicationId: application._id,
           'websiteHandoff.revision': next.revision,
+          'handoffHistory.operationId': reservation.id,
         }))
       ) {
         throw new ConflictException('The linked request has changed');
@@ -660,6 +859,346 @@ export class ApplicationHandoffService
       )
       .exec();
     return this.findApplication(String(application._id));
+  }
+
+  async initializeReminders(
+    request: mongo.WithId<mongo.Document>,
+    assignedAt?: Date,
+  ) {
+    const relation = await new TherapyRequestRelations(this.records.db).require(
+      request,
+    );
+    if (
+      relation.kind !== 'linked' ||
+      !applicationAvailable(relation.application)
+    )
+      return false;
+    const app = await this.findApplication(String(relation.application._id));
+    const reservation: HandoffReservation = {
+      id: randomUUID(),
+      kind: 'reminder_initialize',
+      requestId: String(request._id),
+      at: this.now(),
+      previous: app.handoff,
+      next: app.handoff,
+      requestGuard: selectedAssignmentFence(request),
+      assignedAt,
+    };
+    const reserved = await this.changeApplication(app, { reservation });
+    if (!reserved) return false;
+    await this.finish(reserved);
+    return true;
+  }
+
+  async systemArchive(
+    request: mongo.WithId<mongo.Document>,
+    reason: SystemArchiveReason,
+    at: Date,
+    boundary?: { monthStart: Date; cutoverAt: Date },
+  ) {
+    const relation = await new TherapyRequestRelations(this.records.db).require(
+      request,
+    );
+    if (relation.kind !== 'linked')
+      throw new ConflictException({ code: 'REQUEST_LINK_INVALID' });
+    const application = await this.findApplication(
+      String(relation.application._id),
+    );
+    const previous = application.handoff;
+    const hidden =
+      reason === 'initial_cleanup' &&
+      !!application.trash &&
+      previous.state === 'revoked' &&
+      !previous.psychologistId;
+    const passive =
+      reason === 'initial_cleanup' &&
+      previous.state === 'revoked' &&
+      !previous.psychologistId;
+    if (
+      (!passive && !applicationAvailable(application)) ||
+      [
+        'reservation',
+        'activeSave',
+        'writeAttempt',
+        'registrationWrite',
+        'lifecycleOperation',
+        'replyOperation',
+        'deliveryOperation',
+      ].some((key) => application[key] != null)
+    )
+      return false;
+    if (
+      !['awaiting', 'revoked', 'needs_psychologist'].includes(previous.state) ||
+      request.accepted ||
+      request.acceptancePending ||
+      request.status === 'archived'
+    )
+      return false;
+    await this.records.checkPending(request);
+    const next: ApplicationHandoff =
+      previous.state === 'awaiting'
+        ? {
+            revision: previous.revision + 1,
+            state: 'revoked',
+            reason: 'revoked',
+            requestId: previous.requestId,
+          }
+        : previous;
+    const reservation: HandoffReservation = {
+      id: randomUUID(),
+      kind: 'system_archive',
+      requestId: String(request._id),
+      previous,
+      next,
+      at,
+      reason,
+      ...boundary,
+      requestGuard: selectedAssignmentFence(request),
+    };
+    const reserved = await this.changeApplication(
+      application,
+      { reservation },
+      hidden,
+    );
+    if (!reserved) return false;
+    await this.finish(reserved);
+    return true;
+  }
+
+  async restorePermission(
+    request: mongo.WithId<mongo.Document>,
+    actor: CourseActor,
+  ) {
+    if (!actor.roles.includes(Role.Admin) || !isSystemArchivedRequest(request))
+      return null;
+    const relation = await new TherapyRequestRelations(this.records.db).require(
+      request,
+    );
+    if (
+      relation.kind !== 'linked' ||
+      !applicationAvailable(relation.application) ||
+      !directContact(relation.application as unknown as Application)
+    )
+      return null;
+    const event = request.history[request.history.length - 1];
+    if (
+      !event.operationId ||
+      request.psychologist != null ||
+      !['revoked', 'needs_psychologist'].includes(
+        relation.application.handoff.state,
+      )
+    )
+      return null;
+    const targetOwner = rawId(event.previousOwner);
+    if (targetOwner && !(await this.eligiblePsychologist(targetOwner)))
+      return null;
+    await this.records.checkPending(request);
+    return { expectedVersion: requestVersion(request), targetOwner };
+  }
+
+  async restoreSystemArchive(
+    id: string,
+    actor: CourseActor,
+    command: {
+      expectedVersion: string;
+      operationId?: string;
+      targetOwner?: string | null;
+    },
+  ) {
+    if (!actor.roles.includes(Role.Admin)) throw new ForbiddenException();
+    if (
+      !command.operationId ||
+      !Object.prototype.hasOwnProperty.call(command, 'targetOwner')
+    )
+      throw new BadRequestException({
+        code: TherapyReminderError.RestoreSelectionRequired,
+      });
+    let request = await this.linkedRequest(id);
+    if (!request) throw new NotFoundException();
+    let app = await this.findApplication(String(request.sourceApplicationId));
+    if (
+      app.reservation?.kind === 'system_restore' &&
+      app.reservation.id === command.operationId &&
+      app.reservation.actorId === actor.userId &&
+      app.reservation.inputVersion === command.expectedVersion &&
+      app.reservation.targetOwner === command.targetOwner
+    ) {
+      await this.finish(app);
+      request = await this.linkedRequest(id);
+      app = await this.findApplication(String(app._id));
+    }
+    await new TherapyRequestRelations(this.records.db).require(request);
+    const last = request.lastTransition;
+    if (
+      last?.operationId === command.operationId &&
+      last.action === 'restore' &&
+      last.by === actor.userId &&
+      last.inputVersion === command.expectedVersion &&
+      last.targetOwner === command.targetOwner &&
+      request.status === 'pending' &&
+      rawId(request.psychologist) === command.targetOwner &&
+      last.resultCourseRevision === (request.courseRevision ?? 0) &&
+      last.assignmentRevision === request.assignmentRevision &&
+      last.handoffRevision === app.handoff.revision
+    )
+      return this.restoreReceipt(request);
+    const permission = await this.restorePermission(request, actor);
+    if (
+      !permission ||
+      permission.expectedVersion !== command.expectedVersion ||
+      permission.targetOwner !== command.targetOwner
+    )
+      throw new ConflictException({ code: 'VERSION_STALE' });
+    const previous = app.handoff;
+    const target =
+      permission.targetOwner &&
+      (await this.eligiblePsychologist(permission.targetOwner));
+    const next: ApplicationHandoff = target
+      ? {
+          ...target,
+          state: 'awaiting',
+          revision: previous.revision + 1,
+          requestId: id,
+        }
+      : previous;
+    const reservation: HandoffReservation = {
+      id: command.operationId,
+      kind: 'system_restore',
+      actorId: actor.userId,
+      inputVersion: command.expectedVersion,
+      targetOwner: permission.targetOwner,
+      requestId: id,
+      at: this.now(),
+      previous,
+      next,
+      requestGuard: selectedAssignmentFence(request),
+    };
+    const reserved = await this.changeApplication(app, { reservation });
+    if (!reserved) throw new ConflictException({ code: 'handoff_changed' });
+    await this.finish(reserved);
+    return this.restoreSystemArchive(id, actor, command);
+  }
+
+  restoreReceipt(request: mongo.Document) {
+    const event = request.lastTransition;
+    return {
+      therapyRequestId: String(request._id),
+      psychologistId: rawId(request.psychologist),
+      clientEntryId: null,
+      status: request.status,
+      transitionedAt: request.transitionedAt,
+      operationId: event.operationId,
+      inputVersion: event.inputVersion,
+      assignmentRevision: request.assignmentRevision,
+      handoffRevision: request.websiteHandoff.revision,
+      expectedVersion: requestVersion(request),
+    };
+  }
+
+  private async commitSystemTransition(
+    application: ApplicationRow,
+    reservation: Extract<
+      HandoffReservation,
+      { kind: 'system_archive' | 'system_restore' }
+    >,
+    fence: mongo.Document,
+    history: mongo.Document,
+  ) {
+    const requests = this.records.requests;
+    const request = await requests.findOne({ _id: oid(reservation.requestId) });
+    if (!request) throw new ConflictException({ code: 'handoff_changed' });
+    if (
+      request.history?.some(
+        (event: mongo.Document) => event.operationId === reservation.id,
+      )
+    )
+      return;
+    const relation = await new TherapyRequestRelations(this.records.db).require(
+      request,
+    );
+    if (
+      relation.kind !== 'linked' ||
+      relation.application.reservation?.id !== reservation.id
+    )
+      throw new ConflictException({ code: 'handoff_changed' });
+    if (reservation.kind === 'system_archive') {
+      const changed = await new CourseArchive(this.records, () =>
+        this.now(),
+      ).archivePending(request, reservation.reason, reservation.at, {
+        monthStart: reservation.monthStart,
+        cutoverAt: reservation.cutoverAt,
+        operationId: reservation.id,
+        expected: reservation.requestGuard,
+        set: {
+          websiteHandoff: {
+            revision: reservation.next.revision,
+            state: reservation.next.state,
+          },
+          updatedAt: reservation.at,
+        },
+        unset: { psychologist: '' },
+        handoffHistory: history,
+      });
+      if (!changed) throw new ConflictException({ code: 'VERSION_STALE' });
+    } else {
+      if (
+        !isSystemArchivedRequest(request) ||
+        requestVersion(request) !== reservation.inputVersion
+      )
+        throw new ConflictException({ code: 'VERSION_STALE' });
+      await this.records.checkPending(request);
+      const target = reservation.targetOwner;
+      const assignment = target
+        ? beginAssignment(request, reservation.at)
+        : endAssignment(request);
+      const creator = originalCreator(request);
+      const event = {
+        action: 'restore',
+        at: reservation.at,
+        by: reservation.actorId,
+        inputVersion: reservation.inputVersion,
+        operationId: reservation.id,
+      };
+      const changed = await requests.updateOne(
+        {
+          ...fence,
+          ...reservation.requestGuard,
+          status: 'archived',
+          accepted: { $ne: true },
+          acceptancePending: { $ne: true },
+          clientEntryId: null,
+        },
+        {
+          $set: {
+            ...assignment.$set,
+            ...(!request.createdBy && creator ? { createdBy: creator } : {}),
+            status: 'pending',
+            transitionedAt: reservation.at,
+            updatedAt: reservation.at,
+            ...(target ? { psychologist: oid(target) } : {}),
+            websiteHandoff: {
+              revision: reservation.next.revision,
+              state: reservation.next.state,
+            },
+            lastTransition: {
+              ...event,
+              targetOwner: target,
+              resultCourseRevision: (request.courseRevision ?? 0) + 1,
+              assignmentRevision: assignment.$set.assignmentRevision,
+              handoffRevision: reservation.next.revision,
+            },
+          },
+          $unset: {
+            ...assignment.$unset,
+            ...(!target ? { psychologist: '' } : {}),
+          },
+          $inc: { courseRevision: 1 },
+          $push: { history: event, handoffHistory: history } as mongo.Document,
+        },
+      );
+      if (!changed.matchedCount)
+        throw new ConflictException({ code: 'VERSION_STALE' });
+    }
   }
 
   private async completeAcceptance(
@@ -686,10 +1225,10 @@ export class ApplicationHandoffService
       if (isLegacyCourseSchema()) {
         await this.acceptLegacy(current, reservation, fence);
       } else {
-        await new RequestAcceptance(records).accept(
+        await new RequestAcceptance(records, () => this.now()).accept(
           reservation.requestId,
           next.psychologistId,
-          reservation.choice,
+          { ...reservation.choice, ...reservation.selection },
           reservation.previous.revision,
         );
       }
@@ -816,11 +1355,15 @@ export class ApplicationHandoffService
         },
         {
           $set: {
+            ...endAssignment(request).$set,
             accepted: true,
             user: oid(userId),
             updatedAt: new Date(),
           },
-          $unset: { legacyHandoffAcceptance: '' },
+          $unset: {
+            legacyHandoffAcceptance: '',
+            ...endAssignment(request).$unset,
+          },
         },
       );
     });
@@ -863,6 +1406,8 @@ export class ApplicationHandoffService
           entry.revision === next.revision,
       );
       if (!applied) {
+        if (!request) applicationError(409, 'application_version_conflict');
+        await new TherapyRequestRelations(this.records.db).require(request);
         const result = await this.records.requests.updateOne(
           {
             _id: oid(requestId),
@@ -871,14 +1416,18 @@ export class ApplicationHandoffService
             accepted: { $ne: true },
             acceptancePending: { $ne: true },
             clientEntryId: null,
-            status: { $ne: 'archived' },
+            status: isSystemArchivedRequest(request ?? {})
+              ? 'archived'
+              : { $ne: 'archived' },
+            ...assignmentFence(request),
           },
           {
             $set: {
+              ...endAssignment(request).$set,
               websiteHandoff: { state: next.state, revision: next.revision },
               updatedAt: operation.startedAt,
             },
-            $unset: { psychologist: '' },
+            $unset: { psychologist: '', ...endAssignment(request).$unset },
             $push: {
               handoffHistory: {
                 state: next.state,
@@ -963,7 +1512,17 @@ export class ApplicationHandoffService
     const reservation = application.reservation;
     if (
       handoff?.requestId !== String(request._id) ||
-      handoff.revision !== request.websiteHandoff?.revision ||
+      (handoff.revision !== request.websiteHandoff?.revision &&
+        !(
+          reservation?.kind === 'accept' &&
+          reservation.requestId === String(request._id) &&
+          reservation.previous.revision === handoff.revision &&
+          reservation.next.revision === request.websiteHandoff?.revision &&
+          request.accepted === true &&
+          request.handoffHistory?.some(
+            (event: mongo.Document) => event.operationId === reservation.id,
+          )
+        )) ||
       (reservation && reservation.kind !== 'accept')
     ) {
       throw new ConflictException({ statusCode: 409, code: 'handoff_changed' });
@@ -988,13 +1547,169 @@ export class ApplicationHandoffService
   async mutateLinked(
     request: mongo.WithId<mongo.Document>,
     actor: CourseActor,
-    action: 'accept' | 'decline' | 'redirect' | 'delete',
+    action: 'accept' | 'decline' | 'redirect' | 'delete' | 'waiting',
     selection?: LinkedRequestSelection,
     target?: string,
     choice?: AcceptTherapyRequestDto,
+    decision?: AcceptTherapyRequestDto,
   ) {
+    if (action === 'accept') {
+      const source = await this.findApplication(
+        rawId(request.sourceApplicationId),
+      );
+      const reservation = source.reservation;
+      if (reservation?.kind === 'accept') {
+        await this.visibleLinked(request, actor, selection);
+        if (decision?.continuation) {
+          if (
+            !actor.roles.includes(Role.Psychologist) ||
+            actor.owner !== decision.continuation.owner
+          )
+            throw new ForbiddenException();
+          assertContinuation(request, decision.continuation, reservation);
+        } else if (isBotActor(actor) || decision) {
+          assertAssignmentAuthority(
+            actor,
+            decision as AssignmentSelection,
+            'accept',
+          );
+          if (
+            !sameSelection(
+              reservation.selection,
+              decision as AssignmentSelection,
+            )
+          )
+            throw new ConflictException({
+              code: TherapyReminderError.AssignmentStale,
+            });
+        }
+        if (
+          source.trash ||
+          source.activeSave ||
+          source.lifecycleOperation ||
+          source.writeAttempt ||
+          source.registrationWrite ||
+          source.replyOperation ||
+          source.deliveryOperation ||
+          reservation.requestId !== String(request._id) ||
+          (choice?.mode &&
+            commandDigest(choice) !== commandDigest(reservation.choice))
+        )
+          throw new ConflictException({ code: 'handoff_busy' });
+        // The source reservation proves this operation. Only its own two-document
+        // acceptance may temporarily have the next state on the request side.
+        if (
+          ![reservation.previous.revision, reservation.next.revision].includes(
+            request.websiteHandoff?.revision,
+          ) ||
+          rawId(request.psychologist) !== reservation.previous.psychologistId
+        )
+          throw new ConflictException({ code: 'handoff_changed' });
+        await new TherapyRequestRelations(this.records.db).require({
+          ...request,
+          accepted: false,
+          websiteHandoff: {
+            state: reservation.previous.state,
+            revision: reservation.previous.revision,
+          },
+        });
+        await this.finish(source);
+        return true;
+      }
+    }
+    if (
+      action === 'accept' &&
+      request.accepted &&
+      decision &&
+      selection &&
+      request.acceptance?.selection &&
+      (decision.continuation ||
+        sameSelection(
+          request.acceptance.selection,
+          decision as AssignmentSelection,
+        ))
+    ) {
+      const original = request.acceptance.selection as AssignmentSelection;
+      assertAssignmentAuthority(actor, original, 'accept');
+      if (decision.continuation) {
+        // The bot confirmed the source reservation UUID, not the internal
+        // course opening id. A completed handoff retains that UUID in history.
+        const event = request.handoffHistory?.at(-1);
+        if (
+          event?.state !== 'accepted' ||
+          event.owner !== selection.owner ||
+          event.revision !== request.websiteHandoff?.revision ||
+          event.actorId !== actor.userId ||
+          !event.operationId ||
+          choice
+        )
+          throw new ConflictException({
+            code: TherapyReminderError.ContinuationStale,
+          });
+        assertContinuation(request, decision.continuation, {
+          id: event.operationId,
+          selection: original,
+        });
+      }
+      const relation = await new TherapyRequestRelations(
+        this.records.db,
+      ).require(request);
+      if (
+        relation.kind !== 'linked' ||
+        !applicationAvailable(relation.application) ||
+        request.websiteHandoff?.revision !== selection.revision + 1 ||
+        request.assignmentRevision !==
+          (original.expectedAssignmentRevision ?? 0) ||
+        rawId(request.psychologist) !== selection.owner
+      )
+        throw new ConflictException({
+          code: TherapyReminderError.AssignmentStale,
+        });
+      return new RequestAcceptance(this.records, () => this.now()).accept(
+        String(request._id),
+        actor.owner,
+        { ...choice, ...original },
+        request.websiteHandoff.revision,
+      );
+    }
     const application = await this.visibleLinked(request, actor, selection);
     const previous = application.handoff;
+    if (
+      action !== 'delete' &&
+      (isBotActor(actor) || decision || action === 'waiting')
+    ) {
+      if (decision?.continuation && action === 'accept') {
+        if (
+          !actor.roles.includes(Role.Psychologist) ||
+          actor.owner !== decision.continuation.owner
+        )
+          throw new ForbiddenException();
+        assertContinuation(
+          request,
+          decision.continuation,
+          application.reservation ?? request.acceptance,
+        );
+      } else {
+        assertAssignmentAuthority(
+          actor,
+          decision as AssignmentSelection,
+          action === 'redirect' ? 'transfer' : action,
+        );
+        if (application.reservation?.kind === 'accept') {
+          if (
+            !sameSelection(
+              application.reservation.selection,
+              decision as AssignmentSelection,
+            )
+          )
+            throw new ConflictException({
+              code: TherapyReminderError.AssignmentStale,
+            });
+        } else
+          assertAssignmentSelection(request, decision as AssignmentSelection);
+      }
+    }
+    await new TherapyRequestRelations(this.records.db).require(request);
     if (
       application.trash ||
       application.lifecycleOperation ||
@@ -1033,9 +1748,28 @@ export class ApplicationHandoffService
     ) {
       throw new ForbiddenException();
     }
+    if (action === 'waiting') {
+      if (request.waitingForClientAt) return true;
+      const reserved = await this.changeApplication(application, {
+        reservation: {
+          id: randomUUID(),
+          kind: 'waiting',
+          requestId: String(request._id),
+          at: this.now(),
+          actorId: actor.userId,
+          previous,
+          next: previous,
+          requestGuard: selectedAssignmentFence(request),
+          selection: decision,
+        },
+      });
+      if (!reserved) throw new ConflictException({ code: 'handoff_changed' });
+      await this.finish(reserved);
+      return true;
+    }
     const revision = previous.revision + 1;
     const requestId = previous.requestId;
-    const at = new Date();
+    const at = this.now();
     const id = randomUUID();
     let next: ApplicationHandoff;
     if (action === 'redirect') {
@@ -1067,7 +1801,18 @@ export class ApplicationHandoffService
     const actorId = actor.userId;
     const reservation: HandoffReservation =
       action === 'accept'
-        ? { id, requestId, at, previous, next, kind: 'accept', actorId, choice }
+        ? {
+            id,
+            requestId,
+            at,
+            previous,
+            next,
+            kind: 'accept',
+            actorId,
+            choice,
+            selection: decision as AssignmentSelection,
+            requestGuard: selectedAssignmentFence(request),
+          }
         : {
             id,
             requestId,
@@ -1076,6 +1821,8 @@ export class ApplicationHandoffService
             next,
             kind: action === 'delete' ? 'delete' : 'change',
             actorId,
+            selection: decision as AssignmentSelection,
+            requestGuard: selectedAssignmentFence(request),
           };
     const reserved = await this.changeApplication(application, { reservation });
     if (!reserved)

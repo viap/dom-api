@@ -265,8 +265,17 @@ mongoDescribe(
           const route = '/therapy-requests/' + id + '/accept';
           await call('post', route, other).expect(201, 'true');
           const saved = await read();
+          const retained = { ...before };
+          for (const field of [
+            'assignedAt',
+            'reminders',
+            'waitingForClientAt',
+          ]) {
+            delete retained[field];
+            expect(saved).not.toHaveProperty(field);
+          }
           expect(saved).toMatchObject({
-            ...before,
+            ...retained,
             updatedAt: expect.any(Date),
             accepted: true,
             acceptancePending: false,

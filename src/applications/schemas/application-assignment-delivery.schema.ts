@@ -1,3 +1,4 @@
+import type { ReminderStage } from '@/therapy-requests/therapy-request-assignment';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument } from 'mongoose';
 
@@ -11,10 +12,15 @@ export type DeliveryResult =
 export class ApplicationAssignmentDelivery {
   @Prop({ type: String }) _id: string;
   @Prop({ required: true }) applicationId: string;
+  @Prop() channel?: 'therapy-reminders-v1';
+  @Prop() requestId?: string;
+  @Prop() assignmentRevision?: number;
+  @Prop() stage?: ReminderStage;
+  @Prop() connectionId?: string;
   @Prop({ required: true }) userId: string;
   @Prop({ required: true }) telegramId: string;
   @Prop({ type: Array, required: true }) parts: Array<{
-    duty: NoticePart;
+    duty: NoticePart | ReminderStage;
     revision: number;
   }>;
   @Prop({ required: true }) expiresAt: Date;

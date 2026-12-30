@@ -1,3 +1,16 @@
+import { assignedThrough } from '@/therapy-requests/therapy-request-clock';
+import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
+import {
+  assignmentFence,
+  beginAssignment,
+  endAssignment,
+  requestVersion,
+  SystemArchiveReason,
+  systemArchiveActor,
+  systemArchiveReasons,
+} from '@/therapy-requests/therapy-request-assignment';
+import { TherapyRequestRelations } from '@/therapy-requests/therapy-request-relations';
+import { requirePreparedCourseSchema } from '@/psychologists/course-runtime';
 import { createHash } from 'node:crypto';
 import {
   ConflictException,
@@ -36,6 +49,7 @@ interface Transition {
   by: string;
   comment?: string;
   inputVersion: string;
+  reason?: SystemArchiveReason;
 }
 interface CourseTarget {
   kind: 'manual' | 'pending' | 'pair';
@@ -99,7 +113,10 @@ function result(t: CourseTarget, event: Transition) {
   };
 }
 export class CourseArchive {
-  constructor(readonly records: CourseRecords) {}
+  constructor(
+    readonly records: CourseRecords,
+    private readonly now = () => new Date(),
+  ) {}
   private async target(
     address: CourseAddress,
     actor: CourseActor,
@@ -259,6 +276,12 @@ export class CourseArchive {
             archive: {
               archivedAt: lastArchive.at,
               archivedBy: lastArchive.by,
+              ...(lastArchive.reason
+                ? {
+                    reason: lastArchive.reason,
+                    reasonText: systemArchiveReasons[lastArchive.reason],
+                  }
+                : {}),
               ...(lastArchive.comment ? { comment: lastArchive.comment } : {}),
             },
           }
@@ -283,16 +306,135 @@ export class CourseArchive {
       transitionedAt: t.row.transitionedAt ?? null,
       ...(authorized
         ? {
-            history: history.map(({ action, at, by, comment }) => ({
+            history: history.map(({ action, at, by, comment, reason }) => ({
               action,
               at,
               by,
+              ...(reason
+                ? { reason, reasonText: systemArchiveReasons[reason] }
+                : {}),
               ...(comment ? { comment } : {}),
             })),
           }
         : {}),
     };
   }
+  /** Internal only: caller supplies a persisted snapshot, never HTTP authority. */
+  async archivePending(
+    row: mongo.WithId<mongo.Document>,
+    reason: SystemArchiveReason,
+    at: Date,
+    options: {
+      monthStart?: Date;
+      cutoverAt?: Date;
+      operationId?: string;
+      set?: mongo.Document;
+      unset?: mongo.Document;
+      expected?: mongo.Document;
+      handoffHistory?: mongo.Document;
+    } = {},
+  ) {
+    requirePreparedCourseSchema();
+    if (!Object.prototype.hasOwnProperty.call(systemArchiveReasons, reason))
+      conflict(TherapyReminderError.ArchiveReasonInvalid, String(row._id));
+    if (
+      row.accepted === true ||
+      row.acceptancePending ||
+      row.acceptance ||
+      row.legacyHandoffAcceptance ||
+      row.status === 'archived'
+    )
+      return false;
+    await this.records.checkPending(row);
+    const relation = await new TherapyRequestRelations(this.records.db).require(
+      row,
+    );
+    if (
+      relation.kind === 'linked' &&
+      relation.application.reservation?.id !== options.operationId
+    )
+      conflict('handoff_busy', String(row._id));
+    if (
+      reason === 'assignment_timeout' &&
+      (!(row.assignedAt instanceof Date) ||
+        !(row.assignedAt <= assignedThrough(at, 'archive')) ||
+        !rawId(row.psychologist))
+    )
+      return false;
+    if (
+      reason === 'initial_cleanup' &&
+      (!(row.createdAt instanceof Date) ||
+        !(options.monthStart instanceof Date) ||
+        !(options.cutoverAt instanceof Date) ||
+        row.createdAt >= options.monthStart ||
+        row.createdAt >= options.cutoverAt ||
+        Object.prototype.hasOwnProperty.call(row, 'assignmentRevision'))
+    )
+      return false;
+    const inputVersion = requestVersion(row);
+    const event = {
+      action: 'archive',
+      at,
+      by: systemArchiveActor,
+      reason,
+      inputVersion,
+      ...(options.operationId
+        ? {
+            operationId: options.operationId,
+            previousOwner: rawId(row.psychologist),
+            assignmentRevision: row.assignmentRevision ?? null,
+            handoffRevision: row.websiteHandoff?.revision,
+          }
+        : {}),
+    };
+    const ending = endAssignment(row);
+    const result = await this.records.requests.updateOne(
+      {
+        _id: row._id,
+        ...assignmentFence(row),
+        courseRevision: row.courseRevision ?? null,
+        psychologist: row.psychologist ?? null,
+        clientEntryId: null,
+        accepted: row.accepted ?? null,
+        acceptancePending: { $ne: true },
+        acceptance: null,
+        legacyHandoffAcceptance: null,
+        status: row.status ?? null,
+        sourceApplicationId: row.sourceApplicationId ?? null,
+        websiteHandoff: row.websiteHandoff ?? null,
+        assignedAt: row.assignedAt ?? null,
+        createdAt: row.createdAt,
+        ...options.expected,
+      },
+      {
+        $set: {
+          ...ending.$set,
+          status: 'archived',
+          transitionedAt: at,
+          lastTransition: {
+            ...event,
+            target: [
+              'pending',
+              rawId(row.psychologist),
+              String(row._id),
+              null,
+            ].join('/'),
+          },
+          ...options.set,
+        },
+        $unset: { ...ending.$unset, ...options.unset },
+        $inc: { courseRevision: 1 },
+        $push: {
+          history: event,
+          ...(options.handoffHistory
+            ? { handoffHistory: options.handoffHistory }
+            : {}),
+        } as mongo.Document,
+      },
+    );
+    return result.matchedCount === 1;
+  }
+
   async transition(
     address: CourseAddress,
     actor: CourseActor,
@@ -371,7 +513,7 @@ export class CourseArchive {
     }
     const event: Transition = {
       action,
-      at: new Date(),
+      at: this.now(),
       by: actor.userId,
       inputVersion: command.expectedVersion,
       ...(action === 'archive' && command.comment
@@ -396,6 +538,12 @@ export class CourseArchive {
     const rev =
       (t.kind === 'manual' ? t.row.revision : t.row.courseRevision) ?? 0;
     const oldRev = rev === 0 ? { $in: [0, null] } : rev;
+    const assignment =
+      t.kind === 'pending' && action === 'restore' && t.owner
+        ? beginAssignment(t.row, event.at)
+        : t.kind !== 'manual'
+        ? endAssignment(t.row)
+        : { $set: {}, $unset: {} };
     const changed =
       t.kind === 'manual'
         ? await this.records.profiles.updateOne(
@@ -424,6 +572,9 @@ export class CourseArchive {
         : await this.records.requests.updateOne(
             {
               _id: oid(t.requestId),
+              ...assignmentFence(t.row),
+              sourceApplicationId: t.row.sourceApplicationId ?? null,
+              websiteHandoff: t.row.websiteHandoff ?? null,
               psychologist: t.row.psychologist ?? null,
               clientEntryId: t.row.clientEntryId ?? null,
               accepted: t.row.accepted ?? null,
@@ -433,10 +584,12 @@ export class CourseArchive {
             },
             {
               $set: {
+                ...assignment.$set,
                 status,
                 transitionedAt: event.at,
                 lastTransition: receipt,
               },
+              $unset: assignment.$unset,
               $inc: { courseRevision: 1 },
               $push: { history: event },
             },

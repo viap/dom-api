@@ -1,3 +1,7 @@
+import {
+  systemArchiveActor,
+  systemArchiveReasons,
+} from '@/therapy-requests/therapy-request-assignment';
 import { createHmac } from 'node:crypto';
 import { mongo } from 'mongoose';
 
@@ -80,14 +84,21 @@ export function plain(value: unknown): value is Row {
 }
 // Preserve only structurally valid transition history as an empty array in the
 // relationship graph. Full bytes remain covered by the offline document hash.
-function historyShape(value: unknown) {
+export function historyShape(value: unknown, request = false) {
   if (!Array.isArray(value)) return value;
   const valid = value.every(
     (e) =>
       plain(e) &&
       ['archive', 'restore'].includes(e.action) &&
       e.at instanceof Date &&
-      technical(e.by) &&
+      (technical(e.by) ||
+        (request &&
+          e.action === 'archive' &&
+          e.by === systemArchiveActor &&
+          Object.prototype.hasOwnProperty.call(
+            systemArchiveReasons,
+            e.reason,
+          ))) &&
       typeof e.inputVersion === 'string' &&
       /^[0-9a-f]{64}$/.test(e.inputVersion) &&
       (e.comment === undefined || typeof e.comment === 'string'),
@@ -170,7 +181,10 @@ export async function snapshot(
             return facts;
           });
         if (own(subset, 'history'))
-          subset.history = historyShape(subset.history);
+          subset.history = historyShape(
+            subset.history,
+            col.name === 'therapyrequests',
+          );
         rows[col.name].push({ key: token, hash, doc: subset });
       }
     }

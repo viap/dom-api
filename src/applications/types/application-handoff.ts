@@ -1,3 +1,8 @@
+import type {
+  AssignmentSelection,
+  SystemArchiveReason,
+} from '@/therapy-requests/therapy-request-assignment';
+import type { mongo } from 'mongoose';
 import type { AcceptTherapyRequestDto } from '@/therapy-requests/dto/accept-therapy-request.dto';
 import type { HandoffContacts } from '../application-editor';
 
@@ -37,6 +42,14 @@ export interface ApplicationHandoff {
   plannedBy?: string;
   notice?: AssignmentNotice;
   followup?: AssignmentNotice;
+  deletedRequest?: {
+    requestId: string;
+    deliveries: Array<{
+      claimId: string;
+      handoffRevision: number;
+      assignmentRevision: number;
+    }>;
+  };
 }
 
 export interface HandoffSnapshot extends HandoffContacts {
@@ -53,12 +66,27 @@ interface ReservedHandoff {
   actorId?: string;
   previous: ApplicationHandoff;
   next: ApplicationHandoff;
+  requestGuard?: mongo.Document;
+  selection?: AssignmentSelection;
+  restoreArchived?: boolean;
 }
 
 export type HandoffReservation = ReservedHandoff &
   (
     | { kind: 'create'; snapshot: HandoffSnapshot }
-    | { kind: 'change' | 'delete' }
+    | { kind: 'change' | 'delete' | 'waiting' }
+    | { kind: 'reminder_initialize'; assignedAt?: Date }
+    | {
+        kind: 'system_archive';
+        reason: SystemArchiveReason;
+        monthStart?: Date;
+        cutoverAt?: Date;
+      }
+    | {
+        kind: 'system_restore';
+        inputVersion: string;
+        targetOwner: string | null;
+      }
     | { kind: 'accept'; choice?: AcceptTherapyRequestDto }
   );
 

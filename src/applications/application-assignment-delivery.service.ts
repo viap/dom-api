@@ -1,3 +1,4 @@
+import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
 import {
   Injectable,
   Logger,
@@ -64,7 +65,10 @@ const paths: Record<NoticePart, string> = {
 };
 const duties = Object.keys(paths) as NoticePart[];
 
-function currentNotice(application: Application, duty: NoticePart) {
+function currentNotice(
+  application: Application,
+  duty: ApplicationAssignmentDelivery['parts'][number]['duty'],
+) {
   if (duty === 'coordinator') return application.coordinatorNotice;
   return duty === 'psychologist'
     ? application.handoff?.notice
@@ -315,7 +319,7 @@ export class ApplicationAssignmentDeliveryService
 
   private partKey(
     applicationId: string,
-    part: Pick<Parts[number], 'duty' | 'revision'>,
+    part: ApplicationAssignmentDelivery['parts'][number],
   ) {
     return [applicationId, part.duty, part.revision].join(':');
   }
@@ -488,6 +492,7 @@ export class ApplicationAssignmentDeliveryService
         .findOneAndUpdate(
           {
             _id: claimId,
+            channel: { $ne: reminderCapability },
             grantedAt: { $exists: true },
             $or: [
               { result: null },
@@ -502,7 +507,11 @@ export class ApplicationAssignmentDeliveryService
         .lean()
         .exec()) ??
       (await this.deliveries
-        .findOne({ _id: claimId, grantedAt: { $exists: true } })
+        .findOne({
+          _id: claimId,
+          channel: { $ne: reminderCapability },
+          grantedAt: { $exists: true },
+        })
         .lean()
         .exec());
     if (!delivery) return false;
@@ -530,6 +539,7 @@ export class ApplicationAssignmentDeliveryService
     delivery: ApplicationAssignmentDelivery,
     now: Date,
   ) {
+    if (delivery.channel === reminderCapability) return false;
     const validId = validateObjectId(delivery.applicationId);
     if (!validId) return false;
     const application = await this.applications
@@ -636,6 +646,7 @@ export class ApplicationAssignmentDeliveryService
     );
     const expired = this.deliveries
       .find({
+        channel: { $ne: reminderCapability },
         grantedAt: { $exists: true },
         result: null,
         $or: [{ expiresAt: { $lte: now } }, { expiresAt: null }],
@@ -656,7 +667,11 @@ export class ApplicationAssignmentDeliveryService
       await expired.close();
     }
     const results = this.deliveries
-      .find({ result: { $ne: null }, reportAppliedAt: null })
+      .find({
+        channel: { $ne: reminderCapability },
+        result: { $ne: null },
+        reportAppliedAt: null,
+      })
       .sort({ updatedAt: 1 })
       .lean()
       .cursor({ batchSize: 100 });

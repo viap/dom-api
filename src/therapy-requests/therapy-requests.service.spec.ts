@@ -1,3 +1,4 @@
+import { oid } from '@/psychologists/course-records';
 import { ApplicationHandoffService } from '@/applications/application-handoff.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
@@ -471,6 +472,25 @@ describe('RequestsService', () => {
 
     beforeEach(() => {
       (therapyRequestModel as any).exists = jest.fn().mockResolvedValue(null);
+      (therapyRequestModel as any).db = {
+        db: {
+          collection: (name: string) => ({
+            findOne: jest.fn().mockResolvedValue(
+              name === 'therapyrequests'
+                ? {
+                    _id: oid(requestId),
+                    psychologist: oid(ownId),
+                    accepted: false,
+                  }
+                : null,
+            ),
+            find: jest.fn().mockReturnValue({
+              collation: jest.fn().mockReturnThis(),
+              toArray: async () => [],
+            }),
+          }),
+        },
+      };
     });
 
     it('reject only applies while the request is still assigned to the caller', async () => {
@@ -486,7 +506,14 @@ describe('RequestsService', () => {
       const filter = model.findOneAndUpdate.mock.calls[0][0];
       expect(String(filter.psychologist)).toBe(ownId);
       expect(model.findOneAndUpdate.mock.calls[0][1]).toEqual({
-        $unset: { psychologist: 1, lastTransition: 1 },
+        $set: { assignmentRevision: 0 },
+        $unset: {
+          psychologist: 1,
+          lastTransition: 1,
+          assignedAt: '',
+          waitingForClientAt: '',
+          reminders: '',
+        },
         $inc: { courseRevision: 1 },
       });
     });
