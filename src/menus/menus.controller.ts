@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -30,6 +31,7 @@ import { MenuAdminQueryParams } from './types/admin-query-params.interface';
 export class MenusController {
   constructor(private readonly menusService: MenusService) {}
 
+  @AdminRoleAccess()
   @Get()
   @Roles(Role.Admin, Role.Editor)
   findAll(
@@ -78,6 +80,7 @@ export class MenusController {
     return this.menusService.findPublicGlobalByKey(params.key);
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -88,6 +91,7 @@ export class MenusController {
     return this.menusService.create(createMenuDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -98,6 +102,7 @@ export class MenusController {
     return this.menusService.update(id, updateMenuDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)

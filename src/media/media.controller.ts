@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import { GetUserContext } from '@/common/user-context/user-context.decorator';
 import { UserContext } from '@/common/user-context/user-context.interface';
 import { withRequestCancellation } from '@/common/utils/with-request-cancellation';
@@ -57,6 +58,7 @@ export class MediaController {
     return this.mediaService.findAll(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin')
   @Roles(Role.Admin, Role.Editor)
   findAllAdmin(
@@ -66,12 +68,14 @@ export class MediaController {
     return this.mediaService.findAllAdmin(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin/folders')
   @Roles(Role.Admin, Role.Editor)
   findAllAdminFolders() {
     return this.mediaService.findAllAdminFolders();
   }
 
+  @AdminRoleAccess()
   @Get('admin/:id/usages')
   @Roles(Role.Admin, Role.Editor)
   findAdminUsages(
@@ -102,6 +106,7 @@ export class MediaController {
     return this.mediaService.findManyByIds(body.ids);
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -112,6 +117,7 @@ export class MediaController {
     return this.mediaService.create(createMediaDto);
   }
 
+  @AdminRoleAccess()
   @Post('upload')
   @Roles(Role.Admin, Role.Editor)
   @UseInterceptors(
@@ -187,6 +193,7 @@ export class MediaController {
     return this.mediaService.findOne(id);
   }
 
+  @AdminRoleAccess()
   @Patch(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -197,6 +204,7 @@ export class MediaController {
     return this.mediaService.update(id, updateMediaDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)

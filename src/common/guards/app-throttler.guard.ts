@@ -1,3 +1,4 @@
+import { isAdminRoleToken } from '@/auth/admin-role';
 import { ExecutionContext, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
@@ -52,6 +53,8 @@ export class AppThrottlerGuard extends ThrottlerGuard {
     if (token) {
       try {
         const payload = this.jwtService.verify(token);
+        if (payload && typeof payload === 'object' && isAdminRoleToken(payload))
+          return `user:${payload.sub}`;
         if (payload?.userId) {
           return `user:${payload.userId}`;
         }

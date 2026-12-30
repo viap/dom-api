@@ -46,6 +46,30 @@ describe('AppThrottlerGuard', () => {
     ).resolves.toBe('user:u1');
   });
 
+  it('shares a budget only for a verified admin-role subject', async () => {
+    process.env.WEB_CLIENT_NAME = 'web';
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      sub: 'u1',
+      purpose: 'admin-role',
+      authMethod: 'password',
+      clientName: 'web',
+      webCredentialVersion: 0,
+      activeRole: 'editor',
+      iat: now,
+      exp: now + 100,
+    };
+    const req = { headers: { authorization: 'Bearer role' } };
+    jwtService.verify
+      .mockReturnValueOnce(claims)
+      .mockReturnValueOnce({ sub: 'u1' })
+      .mockImplementationOnce(() => {
+        throw new Error('invalid');
+      });
+    await expect(tracker(req)).resolves.toBe('user:u1');
+    await expect(tracker(req)).resolves.toBe('ip:10.0.0.1');
+    await expect(tracker(req)).resolves.toBe('ip:10.0.0.1');
+  });
   it('tracks forged tokens by IP', async () => {
     jwtService.verify.mockImplementation(() => {
       throw new Error('invalid');

@@ -5,6 +5,15 @@ import {
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
+import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
+import { Role } from '@/roles/enums/roles.enum';
+import {
+  AdminRoleClaims,
+  SessionClaims,
+  maySwitchRole,
+  switchableRoles,
+  auditAdminRole,
+} from './admin-role';
 import { JwtService } from '@nestjs/jwt';
 import { createHash } from 'crypto';
 import { ApiClientsService } from '@/api-clients/api-clients.service';
@@ -33,7 +42,7 @@ export class AuthService {
     private userService: UsersService,
   ) {}
 
-  async verifyToken(token: string): Promise<UserContext | undefined> {
+  async verifyToken(token: string): Promise<SessionClaims | undefined> {
     return await this.jwtService.verifyAsync(token).catch(() => undefined);
   }
 
@@ -138,6 +147,27 @@ export class AuthService {
     };
 
     return { auth_token: await this.jwtService.signAsync(payload) };
+  }
+
+  async issueAdminRole(request: EnhancedRequest, role: Role) {
+    const iat = Math.floor(Date.now() / 1000);
+    if (!maySwitchRole(request, iat) || !switchableRoles.includes(role))
+      throw new ForbiddenException();
+    const actor = request.userContext;
+    const claims: Omit<AdminRoleClaims, 'exp'> = {
+      purpose: 'admin-role',
+      sub: actor.userId,
+      activeRole: role,
+      clientName: actor.clientName,
+      authMethod: 'password',
+      webCredentialVersion: actor.webCredentialVersion,
+      iat,
+    };
+    const auth_token = await this.jwtService.signAsync(claims, {
+      expiresIn: request.originalExp - iat,
+    });
+    auditAdminRole(request, role, true);
+    return { auth_token, role, actorId: actor.userId };
   }
 
   async refreshToken(userContext?: UserContext) {

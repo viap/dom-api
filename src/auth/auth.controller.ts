@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Headers,
+  Header,
   HttpCode,
   HttpException,
   HttpStatus,
@@ -29,10 +30,11 @@ import { AuthFailureReason } from './enums/auth-failure-reason.enum';
 import { joiAuthByTelegramSchema } from './schemas/joi.auth-by-telegram.schema';
 import { joiAuthByUserSchema } from './schemas/joi.auth-by-user.schema';
 import { AuthRequestMetadata } from './types/auth-request-metadata.interface';
-import { randomUUID } from 'crypto';
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { Role } from '@/roles/enums/roles.enum';
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
+import { EnhancedRequest } from '@/common/types/enhanced-request.interface';
+import { requestId, switchableRoles } from './admin-role';
+import { adminRoleSchema } from './schemas/joi.admin-role.schema';
 
 @Controller('auth')
 export class AuthController {
@@ -139,12 +141,23 @@ export class AuthController {
     }
   }
 
+  @Post('admin-role')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store')
+  issueAdminRole(
+    @Req() request: EnhancedRequest,
+    @Body(new JoiValidationPipe(adminRoleSchema)) body: { role: Role },
+  ) {
+    return this.authService.issueAdminRole(request, body.role);
+  }
+
   @Post('refresh-token')
   @HttpCode(HttpStatus.OK)
   refreshToken(@GetUserContext() userContext: UserContext) {
     return this.authService.refreshToken(userContext);
   }
 
+  @AdminRoleAccess(...switchableRoles)
   @Get('check-token')
   @HttpCode(HttpStatus.OK)
   checkToken(): boolean {
@@ -175,7 +188,7 @@ export class AuthController {
     const userAgent = this.readHeaderValue(request.headers['user-agent']);
 
     return {
-      requestId: this.sanitizeRequestId(requestIdHeader),
+      requestId: requestId(requestIdHeader),
       sourceIp,
       userAgent,
       normalizedLogin,
@@ -188,13 +201,6 @@ export class AuthController {
       return '';
     }
     return Array.isArray(value) ? value[0] || '' : value;
-  }
-
-  private sanitizeRequestId(value?: string): string {
-    if (value && UUID_REGEX.test(value)) {
-      return value;
-    }
-    return randomUUID();
   }
 
   private normalizeTelegramId(value: string | undefined): string {

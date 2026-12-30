@@ -49,6 +49,9 @@ Never write deep relative imports like `../../../../common/utils/mongo-sanitizer
 
 ### Authentication & Authorization
 
+- Working JWTs use `purpose=admin-role` and `sub`, without `userId`. AuthGuard revalidates the real Web Admin and projects one role. Never save the clone. Keep original expiry and mode outside refreshable claims.
+- Opt in each admin UI handler with `@AdminRoleAccess()` and require both Admin and selected role in effective `@Roles`. Without `@Roles`, declare explicit allowed roles in the marker. Update the access matrix and test both ordinary and restricted calls.
+
 Password writes use a single conditional MongoDB update over the verified credential state. Preserve the signed authentication method and original credential version through refresh. Keep hashes, rotation flags and credential versions out of user DTOs.
 - Global AuthGuard and RolesGuard applied to all routes
 - JWT tokens with 1-day expiration

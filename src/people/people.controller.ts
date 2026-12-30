@@ -1,3 +1,4 @@
+import { AdminRoleAccess } from '@/roles/decorators/admin-role-access.decorator';
 import {
   Body,
   Controller,
@@ -39,6 +40,7 @@ export class PeopleController {
     return this.peopleService.findAll(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin')
   @Roles(Role.Admin, Role.Editor)
   findAllAdmin(
@@ -48,6 +50,7 @@ export class PeopleController {
     return this.peopleService.findAllAdmin(query);
   }
 
+  @AdminRoleAccess()
   @Get('admin/specializations')
   @Roles(Role.Admin, Role.Editor)
   findSpecializations() {
@@ -60,6 +63,7 @@ export class PeopleController {
     return this.peopleService.findOneAdmin(id);
   }
 
+  @AdminRoleAccess()
   @Post('admin/bulk')
   @Roles(Role.Admin, Role.Editor)
   findManyAdmin(
@@ -93,6 +97,7 @@ export class PeopleController {
     return this.peopleService.findManyByIds(body.ids);
   }
 
+  @AdminRoleAccess()
   @Post()
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.CREATED)
@@ -103,6 +108,7 @@ export class PeopleController {
     return this.peopleService.create(createPersonDto);
   }
 
+  @AdminRoleAccess()
   @Patch(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   update(
@@ -113,6 +119,7 @@ export class PeopleController {
     return this.peopleService.update(id, updatePersonDto);
   }
 
+  @AdminRoleAccess()
   @Delete(':id([0-9a-fA-F]{24})')
   @Roles(Role.Admin, Role.Editor)
   @HttpCode(HttpStatus.NO_CONTENT)
