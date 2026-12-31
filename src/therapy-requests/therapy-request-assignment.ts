@@ -1,6 +1,6 @@
 import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
 import { ForbiddenException } from '@nestjs/common';
-import { mongo } from 'mongoose';
+import { mongo, Types } from 'mongoose';
 import { conflict, rawId } from '@/psychologists/course-records';
 import { courseVersion, CourseActor } from '@/psychologists/course-archive';
 import { Role } from '@/roles/enums/roles.enum';
@@ -16,6 +16,22 @@ export interface AssignmentSelection {
   expectedCourseVersion: string;
   expectedOwner: string | null;
   context: 'personal' | 'general';
+}
+export type ManagementAction = 'transfer' | 'edit' | 'close' | 'delete';
+export interface LinkedManagementCommand extends AssignmentSelection {
+  context: 'general';
+  handoffRevision: number;
+  action: ManagementAction;
+  psychologist?: string;
+  name?: string;
+  descr?: string;
+  comment?: string;
+}
+export function canManageLinked(row: mongo.Document, actor: CourseActor) {
+  return (
+    actor.roles.includes(Role.Admin) ||
+    (actor.roles.includes(Role.Editor) && originalCreator(row) === actor.userId)
+  );
 }
 export interface AcceptanceContinuation {
   operationId: string;
@@ -232,4 +248,66 @@ export function isSystemArchivedRequest(row: mongo.Document) {
     typeof last.inputVersion === 'string' &&
     /^[a-f0-9]{64}$/.test(last.inputVersion)
   );
+}
+
+// Manual archives use real staff identities; never relax the system marker.
+export function isLinkedArchivedRequest(row: mongo.Document) {
+  if (isSystemArchivedRequest(row)) return true;
+  const event = Array.isArray(row.history) ? row.history.at(-1) : null;
+  const handoffs = Array.isArray(row.handoffHistory) ? row.handoffHistory : [];
+  const marker = handoffs.find((h) => h.operationId === event?.operationId);
+  const current = handoffs.at(-1);
+  return (
+    row.sourceApplicationId instanceof Types.ObjectId &&
+    row.status === 'archived' &&
+    (row.accepted == null || row.accepted === false) &&
+    !row.acceptancePending &&
+    !row.acceptance &&
+    !row.legacyHandoffAcceptance &&
+    row.clientEntryId == null &&
+    row.psychologist == null &&
+    !row.assignedAt &&
+    event?.action === 'archive' &&
+    event.reason === 'manual' &&
+    !!rawId(event.by) &&
+    typeof event.operationId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      event.operationId,
+    ) &&
+    event.at instanceof Date &&
+    typeof event.inputVersion === 'string' &&
+    /^[a-f0-9]{64}$/.test(event.inputVersion) &&
+    Number.isSafeInteger(event.handoffRevision) &&
+    event.handoffRevision > 0 &&
+    (event.previousOwner === null ||
+      (typeof event.previousOwner === 'string' &&
+        rawId(event.previousOwner) === event.previousOwner)) &&
+    (event.assignmentRevision === null ||
+      (Number.isSafeInteger(event.assignmentRevision) &&
+        event.assignmentRevision >= 0)) &&
+    marker?.revision === event.handoffRevision + 1 &&
+    marker.state === 'revoked' &&
+    marker.owner == null &&
+    marker.reason === 'closed' &&
+    marker.actorId === event.by &&
+    marker.at instanceof Date &&
+    marker.at.getTime() === event.at.getTime() &&
+    current?.revision === row.websiteHandoff?.revision &&
+    current.state === row.websiteHandoff?.state &&
+    current.owner == null &&
+    current === marker &&
+    current.state === 'revoked'
+  );
+}
+
+export function returnObligation(row: mongo.Document, at: Date) {
+  const authorId = originalCreator(row);
+  if (!authorId || !rawId(row.psychologist)) return undefined;
+  return {
+    notificationId: new Types.ObjectId(),
+    assignmentRevision: assignmentRevision(row),
+    authorId,
+    at,
+    state: 'pending',
+  };
 }

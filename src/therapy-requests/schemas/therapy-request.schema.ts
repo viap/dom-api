@@ -23,6 +23,8 @@ export class TherapyRequest {
   @Prop({ type: Date, select: false }) waitingForClientAt?: Date;
   @Prop({ type: Array, select: false, default: undefined })
   reminderHistory?: unknown[];
+  @Prop({ type: Array, select: false, default: undefined })
+  returnNotifications?: unknown[];
   @Prop({ type: Object, select: false }) reminders?: Record<string, unknown>;
   @Prop() clientEntryId?: string;
   @Prop() acceptancePending?: boolean;
@@ -155,6 +157,7 @@ for (const option of ['toJSON', 'toObject'] as const) {
         'waitingForClientAt',
         'reminders',
         'reminderHistory',
+        'returnNotifications',
       ])
         delete ret[key];
       return ret;

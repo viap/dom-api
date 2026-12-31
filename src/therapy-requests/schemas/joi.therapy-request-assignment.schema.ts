@@ -44,3 +44,40 @@ export const attentionQuerySchema = Joi.object({
   limit: Joi.number().integer().min(1).max(100).default(20),
   offset: Joi.number().integer().min(0).default(0),
 });
+
+export const linkedManagementSchema = Joi.object({
+  ...assignmentSelectionFields,
+  context: Joi.string().valid('general').required(),
+  handoffRevision: Joi.number()
+    .integer()
+    .min(1)
+    .max(Number.MAX_SAFE_INTEGER)
+    .strict()
+    .required(),
+  action: Joi.string().valid('transfer', 'edit', 'close', 'delete').required(),
+  psychologist: Joi.when('action', {
+    is: 'transfer',
+    then: joiObjectId.required(),
+    otherwise: Joi.forbidden(),
+  }),
+  name: Joi.when('action', {
+    is: 'edit',
+    then: Joi.string().trim().min(1),
+    otherwise: Joi.forbidden(),
+  }),
+  descr: Joi.when('action', {
+    is: 'edit',
+    then: Joi.string().allow(''),
+    otherwise: Joi.forbidden(),
+  }),
+  comment: Joi.when('action', {
+    is: 'close',
+    then: Joi.string().trim().empty('').max(500),
+    otherwise: Joi.forbidden(),
+  }),
+})
+  .when(Joi.object({ action: Joi.valid('edit') }).unknown(), {
+    then: Joi.object().or('name', 'descr'),
+  })
+  .unknown(false)
+  .required();

@@ -101,6 +101,7 @@ The WS gateway is **pull-based** — clients request data via socket events; the
 
 - Therapy-request assignment writers share `therapy-request-assignment` and `TherapyRequestClock`; keep assignment and course revisions independent, preserve the original creator, and classify raw forward/reverse source links before choosing an ordinary or linked write. BOT decisions retain their original selection through CAS; continuation authorizes only its captured acceptance operation.
 - `therapy-reminders-v1` uses independent stage grants and durable result history. Linked grants retain the Application delivery fence and lifecycle reconciliation; `unknown` never permits an automatic resend. The reminder import CLI calculates without writes or workers and applies only through the same fenced transitions. See `docs/therapy-request-reminders.md`.
+- BOT linked management uses the D7 source reservation and captured assignment/course/handoff selection. Only Admin or the original Editor author may manage pending pairs; BOT deletion is Admin-only. Manual archive markers retain real actors and operation IDs, separately from system markers. Return-author duties survive reminder resets and use recipient-only MESSAGE receipts; exclude only that saved author from the independent coordinator followup. See `docs/therapy-request-reminders.md`.
 
 
 - Preview cancellation is execution state, separate from ordering identity. Propagate disconnect signals through preview admission and cursor cleanup; only typed overload/deadline failures permit public Default fallback.

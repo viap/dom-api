@@ -346,6 +346,7 @@ describe('NotificationsService', () => {
       {
         _id: '507f1f77bcf86cd799439011',
         applicationEvent: { $exists: false },
+        therapyReturn: { $exists: false },
         dispatchClosed: { $ne: true },
       },
       expect.objectContaining({
@@ -775,6 +776,21 @@ describe('NotificationsService', () => {
   });
 
   describe('getAllActiveForBot', () => {
+    beforeEach(() => {
+      (mockNotificationModel as any).db = {
+        collection: () => ({
+          find: () => ({
+            batchSize() {
+              return this;
+            },
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ done: true }),
+            }),
+            close: async () => undefined,
+          }),
+        }),
+      };
+    });
     const ADMIN = '507f1f77bcf86cd799439001';
     const STALE = '507f1f77bcf86cd799439002';
     const DONE = '507f1f77bcf86cd799439003';
@@ -787,6 +803,7 @@ describe('NotificationsService', () => {
         toObject: () => ({ _id: 'n1' }),
       };
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([notification]),
         }),
@@ -809,6 +826,7 @@ describe('NotificationsService', () => {
 
     it('caps the candidate ids at 5000', async () => {
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([]),
         }),
@@ -827,6 +845,7 @@ describe('NotificationsService', () => {
 
     it('lists nobody as eligible when no user ids are sent', async () => {
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([
             {

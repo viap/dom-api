@@ -193,7 +193,8 @@ export class ApplicationAssignmentDeliveryService
     if (
       sameCoordinator &&
       !isClosedApplication(application.status) &&
-      handoff?.state === 'needs_psychologist'
+      handoff?.state === 'needs_psychologist' &&
+      handoff.followup?.returnAuthorId !== userId
     ) {
       add('followup', handoff.revision, handoff.followup);
     }
@@ -429,6 +430,26 @@ export class ApplicationAssignmentDeliveryService
         // Повторная проверка под защитой закрывает гонку двух выдач.
         // Неизвестный исход блокирует только ту же обязанность и поколение.
         if (await this.hasUnresolvedParts(validId, parts)) return false;
+        const currentApplication = await this.applications
+          .findOne({
+            _id: application._id,
+            'deliveryOperation.key': operation.key,
+          })
+          .lean()
+          .exec();
+        const [currentUser] = await this.users.getByRolesOrIds(
+          [],
+          [session.userId],
+        );
+        if (
+          !currentApplication ||
+          !currentUser ||
+          currentUser.telegramId !== session.telegramId ||
+          !this.groups(currentApplication, currentUser, now).some(
+            (entry) => entry.key === key,
+          )
+        )
+          return false;
         await this.deliveries.create({
           _id: claimId,
           applicationId: validId,

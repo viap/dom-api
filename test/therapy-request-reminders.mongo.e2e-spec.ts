@@ -12,6 +12,8 @@ import { hour } from '@/therapy-requests/therapy-request-clock';
 import {
   systemArchiveActor,
   continuationFor,
+  isLinkedArchivedRequest,
+  isSystemArchivedRequest,
 } from '@/therapy-requests/therapy-request-assignment';
 import { RequestAcceptance } from '@/therapy-requests/request-acceptance';
 import { CourseArchive } from '@/psychologists/course-archive';
@@ -19,6 +21,7 @@ import { TherapyReminderImport } from '@/therapy-requests/therapy-reminder-impor
 import { TherapyRequestRelations } from '@/therapy-requests/therapy-request-relations';
 import { inspectApplicationDeliveries } from '@/applications/application-delivery-lifecycle';
 import { restoreIntegrity } from '@/applications/application-restore-integrity';
+import { therapyReverseLookupCursor } from '@/applications/application-lifecycle.service';
 import { snapshot } from '@/psychologists/course-migration-snapshot';
 import { runtimeInvariants } from '@/psychologists/course-migration';
 import { useLegacyCourseSchema } from '@/psychologists/course-runtime';
@@ -55,6 +58,294 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
       .findOne({ _id: oid(f.ids.application) });
   const age = (hours: number, extra = 0) =>
     f.setNow(new Date(at.getTime() + hours * hour + extra));
+
+  const manage = async (
+    action: 'edit' | 'transfer' | 'close' | 'delete',
+    patch = {},
+    actor = f.admin,
+  ) =>
+    f.service.manageLinked(f.ids.request, actor, {
+      ...(await f.selection()),
+      context: 'general',
+      handoffRevision: (await f.read()).websiteHandoff.revision,
+      action,
+      ...patch,
+    });
+
+  it('keeps edited values, snapshot and deadlines through website reassignment and explicit text clearing', async () => {
+    await f.seed(true);
+    const before = await f.read(),
+      source = await app();
+    await manage('edit', { name: 'Edited name', descr: '' });
+    expect(await f.read()).toMatchObject({
+      assignedAt: before.assignedAt,
+      assignmentRevision: 1,
+      handoffSnapshot: before.handoffSnapshot,
+    });
+    expect((await app()).applicant).toEqual(source.applicant);
+    await manage('transfer', { psychologist: f.ids.otherOwner });
+    const current = await f.read();
+    expect(current).toMatchObject({
+      name: 'Edited name',
+      descr: '',
+      assignmentRevision: 2,
+      createdBy: f.ids.admin,
+    });
+    const personal = await f.service.linkedDetail(
+      f.ids.request,
+      { ...f.actor, userId: f.ids.otherUser, owner: f.ids.otherOwner },
+      { owner: f.ids.otherOwner, revision: current.websiteHandoff.revision },
+    );
+    expect(personal).toMatchObject({
+      name: 'Edited name',
+      descr: '',
+      contacts: [],
+    });
+    expect((await f.service.detail(f.ids.request, f.admin)).descr).toBe('');
+  });
+
+  it.each(['needs_psychologist', 'revoked'])(
+    'manages a proven unassigned %s pair and rejects the earlier assigned form',
+    async (state) => {
+      await f.seed(true);
+      const stale = {
+        ...(await f.selection()),
+        context: 'general' as const,
+        handoffRevision: 1,
+        action: 'close' as const,
+      };
+      await f.service.linkedMutation(f.ids.request, f.actor, {
+        ...(await f.selection()),
+        owner: f.ids.owner,
+        revision: 1,
+        action: 'decline',
+      });
+      if (state === 'revoked') {
+        await f.records.requests.updateOne(
+          { _id: oid(f.ids.request) },
+          { $set: { 'websiteHandoff.state': state } },
+        );
+        await f.connection.db
+          .collection('applications')
+          .updateOne(
+            { _id: oid(f.ids.application) },
+            { $set: { 'handoff.state': state, 'handoff.reason': 'revoked' } },
+          );
+      }
+      const before = await f.read();
+      await expect(
+        f.service.manageLinked(f.ids.request, f.admin, stale),
+      ).rejects.toThrow();
+      expect(await f.read()).toEqual(before);
+      const card = await f.service.detail(f.ids.request, f.admin);
+      expect(card).toMatchObject({
+        psychologistId: null,
+        management: { actions: ['transfer', 'edit', 'close', 'delete'] },
+      });
+      expect(card).not.toHaveProperty('handoffSelection');
+      await manage('transfer', { psychologist: f.ids.otherOwner });
+      expect(await f.read()).toMatchObject({
+        psychologist: oid(f.ids.otherOwner),
+        assignmentRevision: 2,
+        assignedAt: f.clock.now(),
+      });
+      expect((await f.read()).returnNotifications).toEqual(
+        before.returnNotifications,
+      );
+    },
+  );
+
+  it('closes reversibly with a real actor, preserves the website and validates manual archive integrity', async () => {
+    await f.seed(true);
+    const source = await app();
+    await manage('close', { comment: 'Manual closure' });
+    const archived = await f.read();
+    expect(isLinkedArchivedRequest(archived)).toBe(true);
+    expect(isSystemArchivedRequest(archived)).toBe(false);
+    expect(archived.history.at(-1)).toMatchObject({
+      by: f.ids.admin,
+      reason: 'manual',
+      operationId: expect.any(String),
+      comment: 'Manual closure',
+    });
+    expect(archived).not.toHaveProperty('assignedAt');
+    expect(archived).not.toHaveProperty('returnNotifications');
+    expect(await app()).toMatchObject({
+      status: source.status,
+      applicant: source.applicant,
+      handoff: { state: 'revoked' },
+    });
+    expect(await restoreIntegrity(f.connection.db)).toEqual({});
+    const projected = await therapyReverseLookupCursor(
+      f.connection.db,
+      oid(f.ids.application),
+      f.ids.request,
+    ).toArray();
+    expect(isLinkedArchivedRequest(projected[0])).toBe(true);
+    const image = await snapshot(f.connection.db, 'synthetic-key', true);
+    expect(() => runtimeInvariants(image, 'synthetic-key', [])).not.toThrow();
+    const operation = {
+      key: randomUUID(),
+      generation: 1,
+      phase: 'issues_closed',
+      actorId: f.ids.admin,
+      startedAt: f.clock.now(),
+      handoff: (await app()).handoff,
+    };
+    await f.connection.db
+      .collection('applications')
+      .updateOne(
+        { _id: oid(f.ids.application) },
+        { $set: { lifecycleOperation: operation } },
+      );
+    await f.handoffs.applyLifecycleTrash(f.ids.application, operation as any);
+    await f.connection.db.collection('applications').updateOne(
+      { _id: oid(f.ids.application) },
+      {
+        $set: {
+          trash: {
+            at: f.clock.now(),
+            actorId: f.ids.admin,
+            operationId: operation.key,
+          },
+        },
+        $unset: { lifecycleOperation: '' },
+      },
+    );
+    expect(await f.read()).toEqual(archived);
+    expect(await restoreIntegrity(f.connection.db)).toEqual({});
+    expect(
+      await f.handoffs.restorePermission(await f.read(), f.admin),
+    ).toBeNull();
+    await f.connection.db
+      .collection('applications')
+      .updateOne({ _id: oid(f.ids.application) }, { $unset: { trash: '' } });
+    const card = await f.service.detail(f.ids.request, f.admin);
+    expect(card.archive).not.toHaveProperty('reason');
+    const command = { ...card.linkedRestore, operationId: randomUUID() };
+    await f.service.restore(f.ids.request, f.admin, command);
+    expect(await f.read()).toMatchObject({
+      status: 'pending',
+      psychologist: oid(f.ids.owner),
+      assignmentRevision: 2,
+    });
+    await manage('close');
+    const application = await app();
+    const patch = await f.handoffs.planSave(
+      application as any,
+      application as any,
+      {
+        handoff: { action: 'assign', psychologistId: f.ids.otherOwner },
+        handoffRevision: application.handoff.revision,
+      } as any,
+      f.ids.admin,
+      randomUUID(),
+      f.clock.now(),
+    );
+    const reserved = await f.handoffs.changeApplication(
+      application as any,
+      patch,
+    );
+    await f.handoffs.finish(reserved);
+    expect(await f.read()).toMatchObject({
+      status: 'pending',
+      psychologist: oid(f.ids.otherOwner),
+      assignmentRevision: 3,
+    });
+    expect(await restoreIntegrity(f.connection.db)).toEqual({});
+  });
+
+  it.each(['edit', 'close', 'return'] as const)(
+    'recovers the same %s reservation after the request write',
+    async (action) => {
+      await f.seed(true);
+      const applications = (f.handoffs as any).applications;
+      const write = applications.updateOne.bind(applications);
+      const hook = jest
+        .spyOn(applications, 'updateOne')
+        .mockImplementation((...args: any[]) => {
+          if (args[1].$set?.handoff) {
+            hook.mockRestore();
+            return {
+              exec: async () => {
+                throw new Error('after request write');
+              },
+            } as any;
+          }
+          return write(...args);
+        });
+      const command =
+        action === 'return'
+          ? () =>
+              f.service.linkedMutation(f.ids.request, f.actor, {
+                ...selection,
+                owner: f.ids.owner,
+                revision: 1,
+                action: 'decline',
+              })
+          : () => manage(action, action === 'edit' ? { descr: '' } : {});
+      const selection = await f.selection();
+      await expect(command()).rejects.toThrow('after request write');
+      const written = await f.read();
+      expect((await app()).reservation).toBeDefined();
+      await f.handoffs.processDue();
+      expect(await f.read()).toEqual(written);
+      expect((await app()).reservation).toBeUndefined();
+      if (action === 'return') {
+        expect(written.returnNotifications).toHaveLength(1);
+        expect((await app()).handoff.followup.returnAuthorId).toBe(f.ids.admin);
+      }
+    },
+  );
+
+  it('rejects management after acceptance, conflicting links, hidden source and lost author rights', async () => {
+    for (const failure of ['accepted', 'duplicate', 'hidden', 'roles']) {
+      await f.seed(true);
+      const command = {
+        ...(await f.selection()),
+        context: 'general' as const,
+        handoffRevision: 1,
+        action: 'close' as const,
+      };
+      if (failure === 'accepted')
+        await f.service.linkedMutation(f.ids.request, f.actor, {
+          ...(await f.selection()),
+          owner: f.ids.owner,
+          revision: 1,
+          action: 'accept',
+        });
+      if (failure === 'duplicate')
+        await f.records.requests.insertOne({
+          ...(await f.read()),
+          _id: oid(newId()),
+        });
+      if (failure === 'hidden')
+        await f.connection.db.collection('applications').updateOne(
+          { _id: oid(f.ids.application) },
+          {
+            $set: {
+              trash: {
+                at: f.clock.now(),
+                actorId: f.ids.admin,
+                operationId: randomUUID(),
+              },
+            },
+          },
+        );
+      if (failure === 'roles')
+        await f.records.users.updateOne(
+          { _id: oid(f.ids.admin) },
+          { $set: { roles: [Role.User] } },
+        );
+      const before = await f.read(),
+        application = await app();
+      await expect(
+        f.service.manageLinked(f.ids.request, f.admin, command),
+      ).rejects.toThrow();
+      expect(await f.read()).toEqual(before);
+      expect(await app()).toEqual(application);
+    }
+  });
 
   it.each([false, true])(
     'observes 72/168/720 hours and independent stages linked=%s',
@@ -549,7 +840,7 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
   it('retains a verified deletion proof for old reports and rejects invented revisions', async () => {
     await f.seed(true);
     const { key, grant } = await claim();
-    await f.handoffs.mutateLinked(await f.read(), f.admin, 'delete');
+    await manage('delete');
     expect(await f.read()).toBeNull();
     expect((await app()).handoff.deletedRequest.deliveries).toHaveLength(1);
     expect(
@@ -576,10 +867,8 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
         { $set: { createdBy: f.ids.editor } },
       );
       const due = await f.reminders.due(f.sessions);
-      expect(due.some((key) => key.stage === 'creator7')).toBe(!linked);
-      if (linked)
-        expect((await f.read()).reminders.creator7.state).toBe('skipped');
-      else {
+      expect(due.some((key) => key.stage === 'creator7')).toBe(true);
+      {
         await f.records.users.updateOne(
           { _id: oid(f.ids.editor) },
           { $set: { roles: [Role.User] } },

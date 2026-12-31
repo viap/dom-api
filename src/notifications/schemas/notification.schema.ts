@@ -12,6 +12,13 @@ export type NotificationDocument = Notification &
 @Schema({ timestamps: true })
 export class Notification {
   @Prop({ type: Object, select: false })
+  therapyReturn?: {
+    requestId: string;
+    assignmentRevision: number | null;
+    authorId: string;
+  };
+
+  @Prop({ type: Object, select: false })
   applicationEvent?: {
     version: 1;
     kind: 'creation' | 'reply';
@@ -84,6 +91,7 @@ export const schemaNotification = SchemaFactory.createForClass(Notification);
 
 schemaNotification.set('toJSON', {
   transform: (_document, value) => {
+    delete value.therapyReturn;
     delete value.applicationEvent;
     delete value.applicationReferences;
     delete value.dispatchClosed;
@@ -100,3 +108,10 @@ schemaNotification.index(
   { unique: true, partialFilterExpression: { 'applicationEvent.version': 1 } },
 );
 schemaNotification.index({ 'applicationEvent.applicationId': 1 });
+
+schemaNotification.set('toObject', {
+  transform: (_document, value) => {
+    delete value.therapyReturn;
+    return value;
+  },
+});

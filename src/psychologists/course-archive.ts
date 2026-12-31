@@ -276,7 +276,10 @@ export class CourseArchive {
             archive: {
               archivedAt: lastArchive.at,
               archivedBy: lastArchive.by,
-              ...(lastArchive.reason
+              ...(Object.prototype.hasOwnProperty.call(
+                systemArchiveReasons,
+                lastArchive.reason,
+              )
                 ? {
                     reason: lastArchive.reason,
                     reasonText: systemArchiveReasons[lastArchive.reason],
@@ -310,7 +313,10 @@ export class CourseArchive {
               action,
               at,
               by,
-              ...(reason
+              ...(Object.prototype.hasOwnProperty.call(
+                systemArchiveReasons,
+                reason,
+              )
                 ? { reason, reasonText: systemArchiveReasons[reason] }
                 : {}),
               ...(comment ? { comment } : {}),
@@ -322,7 +328,7 @@ export class CourseArchive {
   /** Internal only: caller supplies a persisted snapshot, never HTTP authority. */
   async archivePending(
     row: mongo.WithId<mongo.Document>,
-    reason: SystemArchiveReason,
+    reason: SystemArchiveReason | null,
     at: Date,
     options: {
       monthStart?: Date;
@@ -332,10 +338,16 @@ export class CourseArchive {
       unset?: mongo.Document;
       expected?: mongo.Document;
       handoffHistory?: mongo.Document;
+      manual?: { by: string; comment?: string };
     } = {},
   ) {
     requirePreparedCourseSchema();
-    if (!Object.prototype.hasOwnProperty.call(systemArchiveReasons, reason))
+    if (
+      reason === null
+        ? !rawId(options.manual?.by) || !options.operationId
+        : !!options.manual ||
+          !Object.prototype.hasOwnProperty.call(systemArchiveReasons, reason)
+    )
       conflict(TherapyReminderError.ArchiveReasonInvalid, String(row._id));
     if (
       row.accepted === true ||
@@ -352,6 +364,13 @@ export class CourseArchive {
     if (
       relation.kind === 'linked' &&
       relation.application.reservation?.id !== options.operationId
+    )
+      conflict('handoff_busy', String(row._id));
+    if (
+      reason === null &&
+      (relation.kind !== 'linked' ||
+        relation.application.reservation?.kind !== 'manual_archive' ||
+        relation.application.reservation.actorId !== options.manual.by)
     )
       conflict('handoff_busy', String(row._id));
     if (
@@ -375,8 +394,9 @@ export class CourseArchive {
     const event = {
       action: 'archive',
       at,
-      by: systemArchiveActor,
-      reason,
+      by: options.manual?.by ?? systemArchiveActor,
+      reason: reason ?? 'manual',
+      ...(options.manual?.comment ? { comment: options.manual.comment } : {}),
       inputVersion,
       ...(options.operationId
         ? {

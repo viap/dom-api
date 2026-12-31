@@ -1,18 +1,26 @@
 # Контракт API напоминаний о терапевтических заявках
 
-Реализация плана редакции 3 и OpenSpec `therapy-request-reminders`. Новых настроек нет. Действующие настройки передачи с сайта не изменены.
+Реализация плана редакции 3 и OpenSpec `therapy-request-reminders`, с уточнениями владельца D7 от 31 декабря. D7 заменяет прежний режим только чтения для доступных связанных заявок в общей очереди. Новых настроек нет. Действующие настройки передачи с сайта не изменены.
 
 ## HTTP
 
 Пути ниже используют доверенный `clientName` из авторизации BOT и существующие проверки ролей/владения. Ответы — объекты или массивы без обёртки `data`.
 
-| Маршрут | Вход | Ответ / доступ |
-|---|---|---|
-| `GET /therapy-requests/queues/attention` | `search?`, `limit=20` (1–100), `offset=0` | Массив после фильтрации прав, `X-Total-Count`. Admin; Editor — только обычные заявки. |
-| `GET /therapy-requests/reminders/:therapyRequestId` | `route=p\|m`, `assignmentRevision` | Точная действующая карточка. `p`: собственное назначение психолога; `m`: первоначальный автор с доступом к общей очереди и сроком от 168 часов. |
-| `POST /therapy-requests/:therapyRequestId/waiting-for-client` | исходный выбор назначения | `true`, идемпотентная отметка только своего назначения. |
-| `POST /therapy-requests/linked/:id` | `owner`, `revision`, `action=waiting`, исходный выбор | Та же отметка под резервом источника. Другие действия: `accept`, `decline`, `redirect`; цель перенаправления — `target`. |
-| `POST /therapy-requests/:therapyRequestId/restore` | для связанного системного архива: `expectedVersion`, UUID `operationId`, явный `targetOwner` (ID либо `null`) | Admin; точная квитанция восстановления. Разрешение `linkedRestore` выдаётся карточкой. |
+| Маршрут                                                       | Вход                                                                                                                                      | Ответ / доступ                                                                                                                                  |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /therapy-requests/queues/attention`                      | `search?`, `limit=20` (1–100), `offset=0`                                                                                                 | Массив после фильтрации прав, `X-Total-Count`. Admin; Editor — обычные заявки и собственные связанные непринятые заявки.                        |
+| `GET /therapy-requests/reminders/:therapyRequestId`           | `route=p\|m`, `assignmentRevision`                                                                                                        | Точная действующая карточка. `p`: собственное назначение психолога; `m`: первоначальный автор с доступом к общей очереди и сроком от 168 часов. |
+| `POST /therapy-requests/:therapyRequestId/waiting-for-client` | исходный выбор назначения                                                                                                                 | `true`, идемпотентная отметка только своего назначения.                                                                                         |
+| `POST /therapy-requests/linked/:id`                           | `owner`, `revision`, `action=waiting`, исходный выбор                                                                                     | Та же отметка под резервом источника. Другие действия: `accept`, `decline`, `redirect`; цель перенаправления — `target`.                        |
+| `POST /therapy-requests/:therapyRequestId/restore`            | для связанного системного или подтверждённого ручного архива: `expectedVersion`, UUID `operationId`, явный `targetOwner` (ID либо `null`) | Admin; точная квитанция восстановления. Разрешение `linkedRestore` выдаётся карточкой.                                                          |
+
+Связанные общие карточки BOT управляются через `POST /therapy-requests/:therapyRequestId/manage` (ответ `true`). Доступ: Admin либо Editor с доказанным исходным авторством; `delete` — только Admin. Старый `DELETE` для BOT также запрещён Editor, а для связанной заявки требует перехода на `manage`. Обычные действия и клиенты вне BOT сохраняют существующий контракт.
+
+Для доступной непринятой пары `awaiting`, `needs_psychologist` или `revoked` detail, общая строка списка и строка внимания возвращают необязательное `management: {handoffRevision, actions}`. `actions` содержит `transfer`, `edit`, `close`, для Admin также `delete`. Рядом передаются `assignmentRevision`, `expectedVersion` и `psychologistId`, включая `null` без назначения. Общая карточка не содержит `handoffSelection`. Detail возвращает текущие `name` и `descr`; пустой `descr` сохраняется и читается личной карточкой, исходный `handoffSnapshot` не меняется. Без `management` новые действия не разрешены.
+
+Строгий вход `manage`: `{action, context:'general', expectedAssignmentRevision, expectedCourseVersion, expectedOwner, handoffRevision}`. Дополнительно: для `transfer` обязателен `psychologist`; для `edit` — `name` и/или `descr` (допустима пустая строка описания); для `close` возможен `comment` до 500 символов; для `delete` дополнительных полей нет. Выбор сохраняется с момента показа строки. Команда повторно проверяет действующие роли, автора, пару в обе стороны, владельца, версии, состояние и отсутствие конкурентов. Устаревшие формы не разрешают запись. Правка повышает версию карточки без перезапуска срока; назначение создаёт новый срок и штатный сигнал.
+
+`close` сохраняет ручной архив с настоящим исполнителем, UUID операции и согласованной историей передачи через существующий резерв источника. Admin восстанавливает его через прежний `restore` с явным `targetOwner`; явное назначение с сайта также восстанавливает ту же запись. Проверки lifecycle и целостности признают только подтверждённый ручной маркер; правила системного маркера не расширены. Закрытие и удаление заявки на терапию не меняют статус, автора, координатора, поля и переписку исходного обращения. Не возникает нового отказа или сообщения о возврате.
 
 Исходный выбор передаётся без обновления после повторного чтения:
 
@@ -46,15 +54,21 @@
 
 Коды отказа: `ASSIGNMENT_SELECTION_REQUIRED`, `ASSIGNMENT_STALE`, `ACCEPTANCE_CONTINUATION_STALE`, `ASSIGNMENT_INVALID`, `REQUEST_LINK_INVALID`. Для специального восстановления — `RESTORE_SELECTION_REQUIRED` или `VERSION_STALE`. Квитанция восстановления включает `therapyRequestId`, `psychologistId`, `clientEntryId:null`, `status`, `transitionedAt`, `operationId`, `inputVersion`, `assignmentRevision`, `handoffRevision`, итоговый `expectedVersion`.
 
+## Уведомление автора о возврате
+
+Обе ветви возврата сохраняют отдельное обязательство `returnNotifications` в той же записи, что завершает назначение. Оно не стирается новым назначением или очисткой этапов напоминаний. Пакет существующих уведомлений восстанавливает создание одного адресного `MESSAGE` с сохранённым ID и текстом «Психолог вернул вашу заявку. Назначьте другого психолога в разделе „Заявки → Новые заявки“.». Адресат — только исходный автор с текущим доступом, без запасной рассылки и данных клиента.
+
+Перед выдачей пакета и при `add-received` доступ проверяется заново; для связанной записи выдача проходит под delivery fence источника. Штатный атомарный `received` — одноразовое разрешение боту отправить сообщение: потеря ответа или неизвестный исход не разрешают повтор. Внутренний маркер `therapyReturn` закрыт в DTO и не задаётся публичной записью. Followup отдельному координатору сохраняет свои полномочия; только автор данного возврата исключается из followup по сохранённому `returnAuthorId`, независимо от смены координатора и результата авторского сообщения. `creator7` и авторский маршрут `m` доступны также Editor-автору связанной заявки; `m` всегда требует авторства.
+
 ## WS
 
 В `inited.capabilities` добавлен `therapy-reminders-v1`. Новый канал согласуется отдельно от первичных уведомлений. Все события — запрос/ответ от активного BOT-соединения; сервер ничего не отправляет через push.
 
-| Событие | Вход | Ответ |
-|---|---|---|
-| `therapy-reminders/due` | `{capability:'therapy-reminders-v1', sessions:[{userId,telegramId}]}` | `{capability,candidates:[{requestId,assignmentRevision,stage,userId,telegramId}]}` |
-| `therapy-reminders/claim` | `{capability,requestId,assignmentRevision,stage,session:{userId,telegramId},claimId?}` | `{capability,requestId,assignmentRevision,stage,userId,telegramId,claimId,expiresAt}` либо `false` |
-| `therapy-reminders/result` | `{capability,requestId,assignmentRevision,stage,claimId,result}` | boolean подтверждения сохранения/применения отчёта |
+| Событие                    | Вход                                                                                   | Ответ                                                                                              |
+| -------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `therapy-reminders/due`    | `{capability:'therapy-reminders-v1', sessions:[{userId,telegramId}]}`                  | `{capability,candidates:[{requestId,assignmentRevision,stage,userId,telegramId}]}`                 |
+| `therapy-reminders/claim`  | `{capability,requestId,assignmentRevision,stage,session:{userId,telegramId},claimId?}` | `{capability,requestId,assignmentRevision,stage,userId,telegramId,claimId,expiresAt}` либо `false` |
+| `therapy-reminders/result` | `{capability,requestId,assignmentRevision,stage,claimId,result}`                       | boolean подтверждения сохранения/применения отчёта                                                 |
 
 Этапы: `psychologist3` — `[72,168)` часов; `psychologist7` и `creator7` — `[168,720)`. Они независимы. Допуск действует максимум 60 секунд и не дольше окна. Повторный `claim` с ID — проверка того же допуска, адреса и соединения без продления. После смены сокета потерянный допуск не восстанавливается.
 

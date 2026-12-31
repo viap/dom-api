@@ -1,7 +1,7 @@
 import { validReminderHistory } from '@/therapy-requests/therapy-reminder-delivery';
 import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
 import {
-  isSystemArchivedRequest,
+  isLinkedArchivedRequest,
   reminderStages,
 } from '@/therapy-requests/therapy-request-assignment';
 import { mongo } from 'mongoose';
@@ -77,7 +77,7 @@ export async function restoreIntegrity(
     (a.handoff?.state === 'accepted') === (r.accepted === true) &&
     (r.status !== 'archived' ||
       r.accepted === true ||
-      (isSystemArchivedRequest(r) &&
+      (isLinkedArchivedRequest(r) &&
         !r.psychologist &&
         !r.assignedAt &&
         ['revoked', 'needs_psychologist'].includes(a.handoff.state)));

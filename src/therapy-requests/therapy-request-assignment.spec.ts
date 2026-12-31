@@ -14,8 +14,13 @@ import {
   originalCreator,
   requestVersion,
   systemArchiveActor,
+  isLinkedArchivedRequest,
+  isSystemArchivedRequest,
 } from '@/therapy-requests/therapy-request-assignment';
-import { assignmentSelectionSchema } from '@/therapy-requests/schemas/joi.therapy-request-assignment.schema';
+import {
+  assignmentSelectionSchema,
+  linkedManagementSchema,
+} from '@/therapy-requests/schemas/joi.therapy-request-assignment.schema';
 import { acceptTherapyRequestSchema } from '@/therapy-requests/schemas/joi.accept-therapy-request.schema';
 import { joiCreateTherapyRequestSchema } from '@/therapy-requests/schemas/joi.create-therapy-request.schema';
 import { schemaTherapyRequest } from '@/therapy-requests/schemas/therapy-request.schema';
@@ -218,4 +223,86 @@ describe('assignment deadlines and immutable input', () => {
       );
     },
   );
+});
+
+describe('D7 management contract and archive provenance', () => {
+  const choice = {
+    context: 'general',
+    expectedOwner: null,
+    expectedAssignmentRevision: 0,
+    expectedCourseVersion: 'a'.repeat(64),
+    handoffRevision: 1,
+  };
+  it.each([
+    { action: 'transfer', psychologist: owner },
+    { action: 'edit', name: 'Name' },
+    { action: 'edit', descr: '' },
+    { action: 'close', comment: 'Reason' },
+    { action: 'delete' },
+  ])('accepts only action-specific management data: %j', (command) => {
+    expect(
+      linkedManagementSchema.validate({ ...choice, ...command }).error,
+    ).toBeUndefined();
+  });
+  it.each([
+    { action: 'edit' },
+    { action: 'transfer' },
+    { action: 'delete', name: 'Unexpected' },
+    { action: 'edit', descr: '', contacts: [] },
+    { action: 'close', context: 'personal' },
+    { action: 'close', handoffRevision: '1' },
+    { action: 'close', createdBy: creator },
+    { action: 'close', expectedOwner: undefined },
+  ])('rejects malformed or cross-action management data: %j', (command) => {
+    expect(
+      linkedManagementSchema.validate({ ...choice, ...command }).error,
+    ).toBeDefined();
+  });
+  it('requires a matching manual archive operation and real actor without broadening system markers', () => {
+    const operationId = '0a256e53-2501-49b2-9f84-7a15baebd411';
+    const archive = {
+      _id: oid(id),
+      sourceApplicationId: oid(owner),
+      status: 'archived',
+      accepted: false,
+      websiteHandoff: { state: 'revoked', revision: 2 },
+      history: [
+        {
+          action: 'archive',
+          reason: 'manual',
+          by: creator,
+          at,
+          inputVersion: 'a'.repeat(64),
+          operationId,
+          handoffRevision: 1,
+          previousOwner: owner,
+          assignmentRevision: 1,
+        },
+      ],
+      handoffHistory: [
+        {
+          state: 'revoked',
+          reason: 'closed',
+          revision: 2,
+          operationId,
+          actorId: creator,
+          at,
+        },
+      ],
+    };
+    expect(isLinkedArchivedRequest(archive)).toBe(true);
+    expect(isSystemArchivedRequest(archive)).toBe(false);
+    expect(historyShape(archive.history, true)).toEqual([]);
+    for (const patch of [
+      { psychologist: oid(owner) },
+      { clientEntryId: id },
+      { assignedAt: at },
+      { acceptance: {} },
+      { websiteHandoff: { state: 'revoked', revision: 3 } },
+      { handoffHistory: [] },
+      { history: [{ ...archive.history[0], by: systemArchiveActor }] },
+      { history: [{ ...archive.history[0], operationId: 'invented' }] },
+    ])
+      expect(isLinkedArchivedRequest({ ...archive, ...patch })).toBeFalsy();
+  });
 });

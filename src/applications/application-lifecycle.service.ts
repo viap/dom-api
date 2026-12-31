@@ -1,4 +1,4 @@
-import { isSystemArchivedRequest } from '@/therapy-requests/therapy-request-assignment';
+import { isLinkedArchivedRequest } from '@/therapy-requests/therapy-request-assignment';
 import {
   DeletionJournal,
   retention,
@@ -170,6 +170,9 @@ export function therapyReverseLookupCursor(
           clientEntryId: 1,
           status: 1,
           history: 1,
+          handoffHistory: 1,
+          acceptance: 1,
+          legacyHandoffAcceptance: 1,
           assignedAt: 1,
           assignmentRevision: 1,
         },
@@ -319,7 +322,7 @@ export class ApplicationLifecycleService
             (linked.clientEntryId ||
               (linked.status === 'archived' &&
                 !(
-                  isSystemArchivedRequest(linked) &&
+                  isLinkedArchivedRequest(linked) &&
                   !linked.psychologist &&
                   !linked.assignedAt &&
                   ['revoked', 'needs_psychologist'].includes(row.handoff.state)

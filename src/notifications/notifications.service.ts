@@ -1,4 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { originalCreator } from '@/therapy-requests/therapy-request-assignment';
+import {
+  TherapyRequestRelations,
+  applicationAvailable,
+} from '@/therapy-requests/therapy-request-relations';
+import { oid } from '@/psychologists/course-records';
 import { ApplicationFormType } from '@/applications/enums/application-form-type.enum';
 import {
   buildApplicationAdminUrl,
@@ -292,6 +298,7 @@ export class NotificationsService {
           },
         ],
       })
+      .select('+therapyReturn')
       .populate(needPopulate ? submodels : undefined)
       .exec();
   }
@@ -301,10 +308,18 @@ export class NotificationsService {
     if (!user) return [];
 
     const notifications = await this.getAllActive();
-    return notifications.filter(
-      (notification) =>
+    const visible = await Promise.all(
+      notifications.map(async (notification) =>
         isNotificationAudience(notification, user) &&
-        !hasReceived(notification, toId(user)),
+        !hasReceived(notification, toId(user)) &&
+        (!notification.therapyReturn ||
+          (await this.therapyReturnAudience(notification, toId(user))))
+          ? notification
+          : null,
+      ),
+    );
+    return visible.filter(
+      (notification): notification is NotificationDocument => !!notification,
     );
   }
 
@@ -314,7 +329,6 @@ export class NotificationsService {
   async getAllActiveForBot(
     candidateUserIds?: unknown,
   ): Promise<Array<NotificationDocument | Record<string, unknown>>> {
-    const notifications = await this.getAllActive();
     const uniqueIds = [
       ...new Set(
         (Array.isArray(candidateUserIds) ? candidateUserIds : [])
@@ -333,17 +347,210 @@ export class NotificationsService {
     }
     const ids = uniqueIds.slice(0, MAX_BOT_CANDIDATES);
     const users = ids.length ? await this.userService.getRolesByIds(ids) : [];
+    await this.materializeTherapyReturns(ids);
+    const notifications = await this.getAllActive();
+    return Promise.all(
+      notifications.map(async (notification) => ({
+        ...notification.toObject(),
+        eligibleUserIds: notification.therapyReturn
+          ? (await this.therapyReturnAudience(
+              notification,
+              notification.therapyReturn.authorId,
+            )) &&
+            ids.includes(notification.therapyReturn.authorId) &&
+            !hasReceived(notification, notification.therapyReturn.authorId)
+            ? [notification.therapyReturn.authorId]
+            : []
+          : users
+              .filter(
+                (user) =>
+                  isNotificationAudience(notification, user) &&
+                  !hasReceived(notification, toId(user)),
+              )
+              .map((user) => toId(user)),
+      })),
+    );
+  }
 
-    return notifications.map((notification) => ({
-      ...notification.toObject(),
-      eligibleUserIds: users
-        .filter(
-          (user) =>
-            isNotificationAudience(notification, user) &&
-            !hasReceived(notification, toId(user)),
-        )
-        .map((user) => toId(user)),
-    }));
+  // This durable duty is outside assignment reminder stages. A captured _id
+  // makes creation recoverable; the existing receipt remains the one send grant.
+  private async materializeTherapyReturns(ids: string[]) {
+    if (!ids.length) return;
+    const requests = this.notificationModel.db.collection('therapyrequests');
+    const cursor = requests
+      .find({
+        returnNotifications: {
+          $elemMatch: {
+            state: 'pending',
+            authorId: { $in: ids },
+          },
+        },
+      })
+      .batchSize(100);
+    try {
+      for await (const row of cursor) {
+        for (const event of row.returnNotifications ?? []) {
+          if (
+            event.state !== 'pending' ||
+            !ids.includes(event.authorId) ||
+            !(event.notificationId instanceof Types.ObjectId)
+          )
+            continue;
+          const marker = {
+            requestId: String(row._id),
+            assignmentRevision: event.assignmentRevision,
+            authorId: event.authorId,
+          };
+          const candidate = {
+            _id: event.notificationId,
+            therapyReturn: marker,
+          };
+          if (!(await this.therapyReturnAudience(candidate, event.authorId)))
+            continue;
+          const data = joiCreateNotificationSchema.validate({
+            type: NotificationTypes.MESSAGE,
+            roles: [Role.Admin, Role.Editor],
+            recipients: [event.authorId],
+            message:
+              'Психолог вернул вашу заявку. Назначьте другого психолога в разделе „Заявки → Новые заявки“.',
+          });
+          if (data.error) continue;
+          await this.notificationModel
+            .updateOne(
+              { _id: event.notificationId },
+              {
+                $setOnInsert: {
+                  ...data.value,
+                  recipients: [oid(event.authorId)],
+                  received: [],
+                  therapyReturn: marker,
+                  startsAt: new Date(),
+                  finishAt: new Date(
+                    Date.now() + NOTIFICATION_DAYS_LIFETIME * 86400000,
+                  ),
+                  status: NotificationStatuses.ACTIVE,
+                },
+              },
+              { upsert: true },
+            )
+            .exec()
+            .catch((error) => {
+              if (error?.code !== 11000) throw error;
+            });
+          await requests.updateOne(
+            {
+              _id: row._id,
+              returnNotifications: {
+                $elemMatch: {
+                  notificationId: event.notificationId,
+                  state: 'pending',
+                },
+              },
+            },
+            { $set: { 'returnNotifications.$.state': 'created' } },
+          );
+        }
+      }
+    } finally {
+      await cursor.close();
+    }
+  }
+
+  private async therapyReturnAudience(
+    notification: {
+      _id?: unknown;
+      therapyReturn?: Notification['therapyReturn'];
+    },
+    userId: string,
+    deliveryKey?: string,
+  ) {
+    const marker = notification.therapyReturn;
+    if (!marker || marker.authorId !== userId || !validateObjectId(userId))
+      return false;
+    const db = this.notificationModel.db.db;
+    const row = await new TherapyRequestRelations(db).read(marker.requestId);
+    const user = await db
+      .collection('users')
+      .findOne({ _id: oid(userId) }, { projection: { roles: 1 } });
+    if (
+      !row ||
+      originalCreator(row) !== userId ||
+      !user?.roles?.some(
+        (role: Role) => role === Role.Admin || role === Role.Editor,
+      ) ||
+      !row.returnNotifications?.some(
+        (event) =>
+          String(event.notificationId) === String(notification._id) &&
+          event.authorId === userId &&
+          event.assignmentRevision === marker.assignmentRevision,
+      )
+    )
+      return false;
+    const relation = await new TherapyRequestRelations(db).classify(row);
+    if (relation.kind === 'ordinary') return true;
+    if (relation.kind !== 'linked') return false;
+    const app = relation.application;
+    return (
+      applicationAvailable({
+        ...app,
+        ...(deliveryKey && app.deliveryOperation?.key === deliveryKey
+          ? { deliveryOperation: null }
+          : {}),
+      }) &&
+      (user.roles.includes(Role.Admin) ||
+        (!row.accepted &&
+          !row.acceptancePending &&
+          !row.acceptance &&
+          !row.legacyHandoffAcceptance &&
+          row.status !== 'archived' &&
+          ['awaiting', 'needs_psychologist', 'revoked'].includes(
+            app.handoff.state,
+          )))
+    );
+  }
+
+  private async grantTherapyReturn(
+    notification: NotificationDocument,
+    userId: string,
+  ) {
+    if (!(await this.therapyReturnAudience(notification, userId))) return false;
+    const db = this.notificationModel.db.db;
+    const request = await new TherapyRequestRelations(db).read(
+      notification.therapyReturn.requestId,
+    );
+    const write = async (deliveryKey?: string) => {
+      if (
+        !(await this.therapyReturnAudience(notification, userId, deliveryKey))
+      )
+        return false;
+      const changed = await this.notificationModel.collection.updateOne(
+        {
+          _id: notification._id,
+          dispatchClosed: { $ne: true },
+          status: NotificationStatuses.ACTIVE,
+          received: { $ne: oid(userId) },
+        },
+        { $addToSet: { received: oid(userId) } },
+      );
+      return changed.modifiedCount === 1;
+    };
+    const result =
+      request?.sourceApplicationId instanceof Types.ObjectId
+        ? (
+            await runDeliveryOperation(
+              db,
+              request.sourceApplicationId,
+              'notification_dispatch',
+              { notificationId: String(notification._id), userId },
+              (operation) => write(operation.key),
+            )
+          )?.value ?? false
+        : await write();
+    if (result)
+      await isolateDeliveryRecovery('notification_status', () =>
+        this.updateNotificationStatus(String(notification._id)),
+      );
+    return result;
   }
 
   async create(
@@ -466,7 +673,11 @@ export class NotificationsService {
           : undefined;
 
       const existing = await this.notificationModel
-        .findOne({ _id: validId, applicationEvent: { $exists: false } })
+        .findOne({
+          _id: validId,
+          applicationEvent: { $exists: false },
+          therapyReturn: { $exists: false },
+        })
         .select('+applicationReferences +dispatchClosed')
         .lean()
         .exec();
@@ -488,6 +699,7 @@ export class NotificationsService {
           .findOneAndUpdate(
             {
               _id: validId,
+              therapyReturn: { $exists: false },
               applicationEvent: { $exists: false },
               dispatchClosed: existing.dispatchClosed ?? { $ne: true },
             },
@@ -529,7 +741,9 @@ export class NotificationsService {
     // NOTICE: the user must still be in the audience by current roles.
     const notification = await this.notificationModel
       .findById(validNotificationId)
-      .select('+applicationEvent +dispatchClosed +applicationReferences')
+      .select(
+        '+applicationEvent +dispatchClosed +applicationReferences +therapyReturn',
+      )
       .exec();
     if (
       !notification ||
@@ -538,6 +752,9 @@ export class NotificationsService {
     ) {
       return false;
     }
+
+    if (notification.therapyReturn)
+      return this.grantTherapyReturn(notification, String(user._id));
 
     const linkedIds = [
       ...(notification.applicationEvent
@@ -651,7 +868,11 @@ export class NotificationsService {
     const validId = validateObjectId(id);
     if (!validId) return false;
     return !!(await this.notificationModel
-      .findOneAndDelete({ _id: validId, applicationEvent: { $exists: false } })
+      .findOneAndDelete({
+        _id: validId,
+        applicationEvent: { $exists: false },
+        therapyReturn: { $exists: false },
+      })
       .exec());
   }
 

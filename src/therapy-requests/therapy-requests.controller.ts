@@ -1,11 +1,13 @@
 import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
 import {
   AssignmentSelection,
+  LinkedManagementCommand,
   assertAssignmentAuthority,
   isBotActor,
 } from '@/therapy-requests/therapy-request-assignment';
 import {
   assignmentSelectionSchema,
+  linkedManagementSchema,
   decisionSchema,
   attentionQuerySchema,
   reminderCardSchema,
@@ -98,6 +100,22 @@ export class TherapyRequestsController {
       id,
       this.actor(request),
       query,
+    );
+  }
+
+  @Post(':therapyRequestId/manage')
+  @Roles(Role.Admin, Role.Editor)
+  @HttpCode(200)
+  manage(
+    @Request() request: EnhancedRequest,
+    @Param('therapyRequestId') id: string,
+    @Body(new JoiValidationPipe(linkedManagementSchema))
+    command: LinkedManagementCommand,
+  ) {
+    return this.therapyRequestService.manageLinked(
+      id,
+      this.actor(request),
+      command,
     );
   }
 
@@ -326,6 +344,11 @@ export class TherapyRequestsController {
     @Param('therapyRequestId') therapyRequestId: string,
     @Request() request: EnhancedRequest,
   ) {
+    if (
+      isBotActor(request.userContext) &&
+      !request.userContext.roles.includes(Role.Admin)
+    )
+      throw new ForbiddenException();
     return this.therapyRequestService.remove(
       therapyRequestId,
       this.actor(request),

@@ -22,6 +22,7 @@ export interface AssignmentNotice {
   expiresAt?: Date;
   plain?: boolean;
   retryAt?: Date;
+  returnAuthorId?: string | null;
 }
 
 export interface ApplicationHandoff {
@@ -69,12 +70,15 @@ interface ReservedHandoff {
   requestGuard?: mongo.Document;
   selection?: AssignmentSelection;
   restoreArchived?: boolean;
+  returned?: mongo.Document;
 }
 
 export type HandoffReservation = ReservedHandoff &
   (
     | { kind: 'create'; snapshot: HandoffSnapshot }
     | { kind: 'change' | 'delete' | 'waiting' }
+    | { kind: 'edit'; patch: { name?: string; descr?: string } }
+    | { kind: 'manual_archive'; comment?: string }
     | { kind: 'reminder_initialize'; assignedAt?: Date }
     | {
         kind: 'system_archive';

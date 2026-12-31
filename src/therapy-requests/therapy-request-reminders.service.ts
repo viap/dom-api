@@ -179,11 +179,7 @@ export class TherapyRequestRemindersService
       row.assignedAt instanceof Date
     );
   }
-  private async recipient(
-    row: mongo.Document,
-    stage: ReminderStage,
-    linked: boolean,
-  ) {
+  private async recipient(row: mongo.Document, stage: ReminderStage) {
     const owner = rawId(row.psychologist);
     const profile =
       owner &&
@@ -202,7 +198,7 @@ export class TherapyRequestRemindersService
     const permitted =
       stage === 'creator7'
         ? user?.roles?.includes(Role.Admin) ||
-          (!linked && user?.roles?.includes(Role.Editor))
+          user?.roles?.includes(Role.Editor)
         : user?.roles?.includes(Role.Psychologist) &&
           rawId(profile?.user) === id;
     return permitted
@@ -229,7 +225,7 @@ export class TherapyRequestRemindersService
     await this.records.checkPending(row);
     return {
       relation,
-      recipient: await this.recipient(row, stage, relation.kind === 'linked'),
+      recipient: await this.recipient(row, stage),
     };
   }
   private ready(notice: mongo.Document, now: Date) {
@@ -281,11 +277,7 @@ export class TherapyRequestRemindersService
               continue;
             classification ??= this.relations.require(row);
             const relation = await classification;
-            const recipient = await this.recipient(
-              row,
-              stage,
-              relation.kind === 'linked',
-            );
+            const recipient = await this.recipient(row, stage);
             if (!recipient && stage !== 'creator7') continue;
             if (
               recipient &&
@@ -487,7 +479,7 @@ export class TherapyRequestRemindersService
             !connectionActive()
           )
             return false;
-          const recipient = await this.recipient(current, key.stage, true);
+          const recipient = await this.recipient(current, key.stage);
           if (
             recipient?.userId !== session.userId ||
             recipient?.telegramId !== session.telegramId
