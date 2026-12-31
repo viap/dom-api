@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { getModelToken } from '@nestjs/mongoose';
 import { Test } from '@nestjs/testing';
+import { oid } from '@/psychologists/course-records';
 import request from 'supertest';
 import { ApplicationsController } from '@/applications/applications.controller';
 import { ApplicationsService } from '@/applications/applications.service';
@@ -81,15 +82,53 @@ function model(handlers: Record<string, (...args: any[]) => unknown> = {}) {
           return {
             db: {
               collection: (name: string) => ({
-                find: () => emptyCursor,
+                find: (filter?: Record<string, any>) => {
+                  const source = oid(SOURCE_APPLICATION);
+                  const rows = [];
+                  if (
+                    name === 'applications' &&
+                    filter?.$or?.some((clause) =>
+                      clause['handoff.requestId']?.$in?.includes(
+                        LINKED_REQUEST_OF_P2,
+                      ),
+                    )
+                  ) {
+                    rows.push({
+                      _id: source,
+                      handoff: {
+                        requestId: LINKED_REQUEST_OF_P2,
+                        psychologistId: P2,
+                        state: 'awaiting',
+                        revision: 1,
+                      },
+                    });
+                  } else if (
+                    name === 'therapyrequests' &&
+                    filter?.sourceApplicationId?.$in?.includes(
+                      SOURCE_APPLICATION,
+                    )
+                  ) {
+                    rows.push({
+                      _id: oid(LINKED_REQUEST_OF_P2),
+                      sourceApplicationId: source,
+                    });
+                  }
+                  return {
+                    ...emptyCursor,
+                    collation() {
+                      return this;
+                    },
+                    toArray: async () => rows,
+                  };
+                },
                 findOne: async (filter?: Record<string, unknown>) => {
                   if (name === 'therapyrequests') {
                     if (String(filter?._id) === LINKED_REQUEST_OF_P2) {
                       return {
-                        _id: LINKED_REQUEST_OF_P2,
-                        psychologist: P2,
+                        _id: oid(LINKED_REQUEST_OF_P2),
+                        psychologist: oid(P2),
                         accepted: false,
-                        sourceApplicationId: SOURCE_APPLICATION,
+                        sourceApplicationId: oid(SOURCE_APPLICATION),
                         websiteHandoff: { state: 'awaiting', revision: 1 },
                       };
                     }
@@ -231,16 +270,14 @@ describe('Access rules (e2e)', () => {
     users[ADMIN].roles = ['admin', 'editor', 'psychologist'];
     try {
       const sign = (activeRole: string) =>
-        app
-          .get(JwtService)
-          .sign({
-            purpose: 'admin-role',
-            sub: ADMIN,
-            authMethod: 'password',
-            webCredentialVersion: 0,
-            clientName: 'access-web',
-            activeRole,
-          });
+        app.get(JwtService).sign({
+          purpose: 'admin-role',
+          sub: ADMIN,
+          authMethod: 'password',
+          webCredentialVersion: 0,
+          clientName: 'access-web',
+          activeRole,
+        });
       const http = request(app.getHttpServer());
       await http
         .put('/users/' + PLAIN)

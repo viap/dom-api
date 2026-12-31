@@ -1,3 +1,6 @@
+import { ConflictException } from '@nestjs/common';
+import { TherapyRequestRemindersService } from '@/therapy-requests/therapy-request-reminders.service';
+import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
 import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
 import { assignmentCapability } from '@/applications/schemas/joi.application-assignment-delivery.schema';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -12,6 +15,7 @@ describe('WsGateway', () => {
   };
   let connectionHandler: (client: unknown) => void;
   let delivery: { due: jest.Mock; claim: jest.Mock; report: jest.Mock };
+  let reminders: { due: jest.Mock; claim: jest.Mock; report: jest.Mock };
   const originalBotClientName = process.env.BOT_CLIENT_NAME;
   const originalBotClientPassword = process.env.BOT_CLIENT_PASSWORD;
 
@@ -33,9 +37,15 @@ describe('WsGateway', () => {
       report: jest.fn().mockResolvedValue(true),
     };
 
+    reminders = {
+      due: jest.fn().mockResolvedValue([]),
+      claim: jest.fn().mockResolvedValue(null),
+      report: jest.fn().mockResolvedValue(true),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WsGateway,
+        { provide: TherapyRequestRemindersService, useValue: reminders },
         {
           provide: ApplicationAssignmentDeliveryService,
           useValue: delivery,
@@ -56,6 +66,108 @@ describe('WsGateway', () => {
   afterEach(() => {
     process.env.BOT_CLIENT_NAME = originalBotClientName;
     process.env.BOT_CLIENT_PASSWORD = originalBotClientPassword;
+  });
+
+  it('negotiates reminders independently and binds revalidation to the active connection', async () => {
+    const client = createClient('reminder-bot', botHeader) as never;
+    connectionHandler(client);
+    const key = {
+      requestId: '1'.repeat(24),
+      assignmentRevision: 7,
+      stage: 'psychologist7',
+    };
+    const session = { userId: '2'.repeat(24), telegramId: '1234' };
+    const command = { capability: reminderCapability, ...key, session };
+    expect(await gateway.reminderClaim(client, command)).toBe(false);
+    expect(
+      await gateway.remindersDue(client, {
+        capability: assignmentCapability,
+        sessions: [],
+      }),
+    ).toBe(false);
+    expect(
+      await gateway.remindersDue(client, {
+        capability: reminderCapability,
+        sessions: [session],
+      }),
+    ).toEqual({ capability: reminderCapability, candidates: [] });
+    await gateway.reminderClaim(client, command);
+    expect(reminders.claim).toHaveBeenCalledWith(
+      key,
+      session,
+      'reminder-bot',
+      undefined,
+      expect.any(Function),
+    );
+    const active = reminders.claim.mock.calls[0][4];
+    expect(active()).toBe(true);
+    gateway.handleDisconnect(client);
+    expect(active()).toBe(false);
+    expect(await gateway.reminderClaim(client, command)).toBe(false);
+  });
+  it('acks a claim whose request became ineligible after polling', async () => {
+    const client = createClient('stale-reminder', botHeader) as never;
+    connectionHandler(client);
+    await gateway.remindersDue(client, {
+      capability: reminderCapability,
+      sessions: [],
+    });
+    const service = Object.create(TherapyRequestRemindersService.prototype);
+    service.claimCurrent = jest
+      .fn()
+      .mockRejectedValue(new ConflictException({ code: 'ASSIGNMENT_INVALID' }));
+    service.logger = { warn: jest.fn() };
+    reminders.claim.mockImplementation((...args) => service.claim(...args));
+    await expect(
+      gateway.reminderClaim(client, {
+        capability: reminderCapability,
+        requestId: '1'.repeat(24),
+        assignmentRevision: 1,
+        stage: 'creator7',
+        session: { userId: '2'.repeat(24), telegramId: '1234' },
+      }),
+    ).resolves.toBe(false);
+    expect(service.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates the full reminder report key and never uses the old report channel', async () => {
+    const client = createClient('reminder-result', botHeader) as never;
+    connectionHandler(client);
+    await gateway.remindersDue(client, {
+      capability: reminderCapability,
+      sessions: [],
+    });
+    const command = {
+      capability: reminderCapability,
+      requestId: '1'.repeat(24),
+      assignmentRevision: 1,
+      stage: 'creator7',
+      claimId: 'cad69854-2fb1-45ee-a63f-545f11244f89',
+      result: { outcome: 'sent', messageId: 7 },
+    };
+    expect(
+      await gateway.reminderResult(client, {
+        ...command,
+        assignmentRevision: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      await gateway.reminderResult(client, {
+        ...command,
+        capability: assignmentCapability,
+      }),
+    ).toBe(false);
+    expect(await gateway.reminderResult(client, command)).toBe(true);
+    expect(reminders.report).toHaveBeenCalledWith(
+      {
+        requestId: command.requestId,
+        assignmentRevision: 1,
+        stage: 'creator7',
+      },
+      command.claimId,
+      command.result,
+    );
+    expect(delivery.report).not.toHaveBeenCalled();
   });
 
   it('serves notification batches to the bot', async () => {

@@ -1,3 +1,5 @@
+import { validReminderHistory } from '@/therapy-requests/therapy-reminder-delivery';
+import { reminderStages } from '@/therapy-requests/therapy-request-assignment';
 import { mongo, Types } from 'mongoose';
 import { commandDigest } from '@/applications/application-editor';
 import { applicationError } from '@/applications/application-inbox-policy';
@@ -220,7 +222,7 @@ export async function inspectApplicationDeliveries(
       a.kind.localeCompare(b.kind) || a.deliveryId.localeCompare(b.deliveryId),
   );
   const notices = assignmentNotices(parent);
-  const brokenAssignment = notices.some(
+  let brokenAssignment = notices.some(
     ([, duty, notice, revision]) =>
       ['claimed', 'unknown'].includes(notice?.state) &&
       !assignments.some(
@@ -235,6 +237,24 @@ export async function inspectApplicationDeliveries(
           ),
       ),
   );
+  if (
+    parent?.handoff?.requestId &&
+    Types.ObjectId.isValid(parent.handoff.requestId)
+  ) {
+    const request = await db
+      .collection('therapyrequests')
+      .findOne({ _id: new Types.ObjectId(parent.handoff.requestId) });
+    for (const stage of reminderStages) {
+      const notice = request?.reminders?.[stage];
+      if (!['claimed', 'unknown'].includes(notice?.state)) continue;
+      const attempt = assignments.find((row) => row._id === notice.claimId);
+      if (
+        !attempt?.grantedAt ||
+        !(await validReminderHistory(db, attempt, parent))
+      )
+        brokenAssignment = true;
+    }
+  }
   const primary = copies.exact.filter(
     (row) => row.applicationEvent.kind === 'creation',
   );

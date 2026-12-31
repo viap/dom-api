@@ -1,3 +1,4 @@
+import { isLinkedArchivedRequest } from '@/therapy-requests/therapy-request-assignment';
 import {
   DeletionJournal,
   retention,
@@ -168,6 +169,12 @@ export function therapyReverseLookupCursor(
           acceptancePending: 1,
           clientEntryId: 1,
           status: 1,
+          history: 1,
+          handoffHistory: 1,
+          acceptance: 1,
+          legacyHandoffAcceptance: 1,
+          assignedAt: 1,
+          assignmentRevision: 1,
         },
       },
     )
@@ -312,7 +319,14 @@ export class ApplicationLifecycleService
             String(linked.psychologist) !== row.handoff.psychologistId) ||
           (linked.accepted === true) !== (row.handoff.state === 'accepted') ||
           (row.handoff.state !== 'accepted' &&
-            (linked.clientEntryId || linked.status === 'archived')) ||
+            (linked.clientEntryId ||
+              (linked.status === 'archived' &&
+                !(
+                  isLinkedArchivedRequest(linked) &&
+                  !linked.psychologist &&
+                  !linked.assignedAt &&
+                  ['revoked', 'needs_psychologist'].includes(row.handoff.state)
+                )))) ||
           linked.acceptancePending ||
           therapy.some((r) => String(r._id) !== row.handoff.requestId)
         : therapy.length);

@@ -1,3 +1,9 @@
+import { validReminderHistory } from '@/therapy-requests/therapy-reminder-delivery';
+import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
+import {
+  isLinkedArchivedRequest,
+  reminderStages,
+} from '@/therapy-requests/therapy-request-assignment';
 import { mongo } from 'mongoose';
 import type { Application } from '@/applications/schemas/application.schema';
 import { applicationRegistrationIdentity } from '@/applications/application-registration';
@@ -68,7 +74,13 @@ export async function restoreIntegrity(
     a.handoff?.state === r.websiteHandoff?.state &&
     (!a.handoff?.psychologistId ||
       same(a.handoff.psychologistId, r.psychologist)) &&
-    (a.handoff?.state === 'accepted') === (r.accepted === true);
+    (a.handoff?.state === 'accepted') === (r.accepted === true) &&
+    (r.status !== 'archived' ||
+      r.accepted === true ||
+      (isLinkedArchivedRequest(r) &&
+        !r.psychologist &&
+        !r.assignedAt &&
+        ['revoked', 'needs_psychologist'].includes(a.handoff.state)));
   const notificationExists = async (
     kind: string,
     id: unknown,
@@ -103,7 +115,16 @@ export async function restoreIntegrity(
       flag('hidden_record');
     if (a.handoff?.requestId) {
       const request = await lookup('therapyrequests', a.handoff.requestId);
-      if (!request || !handoffMatches(a, request)) flag('handoff');
+      if (
+        (!request &&
+          !(
+            a.handoff.state === 'revoked' &&
+            a.handoff.reason === 'deleted' &&
+            a.handoff.deletedRequest?.requestId === a.handoff.requestId
+          )) ||
+        (request && !handoffMatches(a, request))
+      )
+        flag('handoff');
     } else if (['awaiting', 'accepted'].includes(a.handoff?.state))
       flag('handoff');
     const identity = applicationRegistrationIdentity(
@@ -204,7 +225,13 @@ export async function restoreIntegrity(
     const parent = await lookup('applications', d.applicationId);
     if (!parent || !Array.isArray(d.parts) || !d.parts.length)
       flag('assignment');
-    else
+    else if (d.channel === reminderCapability) {
+      if (
+        (d.grantedAt || d.result?.outcome !== 'not_called') &&
+        !(await validReminderHistory(db, d, parent))
+      )
+        flag('assignment_revision');
+    } else
       for (const part of d.parts) {
         const current = notices(parent).find(
           (entry) => entry.duty === part?.duty,
@@ -231,6 +258,20 @@ export async function restoreIntegrity(
     const parent = await lookup('applications', r.sourceApplicationId);
     if (!parent || !handoffMatches(parent, r)) flag('reverse_handoff');
     if (r.acceptancePending) flag('handoff_pending');
+    for (const stage of reminderStages) {
+      const notice = r.reminders?.[stage];
+      if (!['claimed', 'unknown'].includes(notice?.state)) continue;
+      const attempt = await lookup(
+        'applicationassignmentdeliveries',
+        notice.claimId,
+      );
+      if (
+        !attempt ||
+        !attempt.grantedAt ||
+        !(await validReminderHistory(db, attempt, parent))
+      )
+        flag('reminder_attempt');
+    }
   });
   await scan('events', async (e) => {
     if (e.registrationOperation != null) flag('registration_pending');

@@ -1,3 +1,12 @@
+import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
+import {
+  AssignmentSelection,
+  assertAssignmentSelection,
+  assertContinuation,
+  sameSelection,
+  selectedAssignmentFence,
+  endAssignment,
+} from '@/therapy-requests/therapy-request-assignment';
 import { createHash } from 'node:crypto';
 import { DEFAULT_TIMEZONE } from '@/common/const/timezone';
 import {
@@ -30,6 +39,8 @@ export interface Acceptance {
   version: string;
   generation: number;
   entryRevision?: number;
+  selection?: AssignmentSelection;
+  resultCourseRevision?: number;
 }
 type RequestRow = mongo.WithId<mongo.Document>;
 const telegramName = (contacts: mongo.Document[] = []) =>
@@ -43,7 +54,10 @@ function clientContacts(contacts: mongo.Document[] = []) {
 }
 
 export class RequestAcceptance {
-  constructor(readonly records: CourseRecords) {}
+  constructor(
+    readonly records: CourseRecords,
+    private readonly now = () => new Date(),
+  ) {}
 
   private async identity(request: RequestRow) {
     if (request.user == null) return null;
@@ -120,10 +134,13 @@ export class RequestAcceptance {
         ]),
       )
       .digest('hex');
-    if (choice && (choice.expectedVersion !== version || !candidates.length))
+    if (
+      choice?.mode &&
+      (choice.expectedVersion !== version || !candidates.length)
+    )
       conflict('CHOICE_STALE', target);
     if (!candidates.length && activeLinked) conflict('ACTIVE_COURSE', target);
-    if (!choice && candidates.length) {
+    if (!choice?.mode && candidates.length) {
       throw new ConflictException({
         statusCode: 409,
         code: 'CHOICE_REQUIRED',
@@ -136,6 +153,17 @@ export class RequestAcceptance {
     if (choice?.mode === 'attach' && !candidates.includes(choice.clientEntryId))
       conflict('CHOICE_STALE', target);
     return {
+      ...(choice &&
+      Object.prototype.hasOwnProperty.call(choice, 'expectedAssignmentRevision')
+        ? {
+            selection: {
+              expectedAssignmentRevision: choice.expectedAssignmentRevision,
+              expectedCourseVersion: choice.expectedCourseVersion,
+              expectedOwner: choice.expectedOwner,
+              context: choice.context,
+            } as AssignmentSelection,
+          }
+        : {}),
       id: newId(),
       owner,
       ownerUserId,
@@ -174,6 +202,30 @@ export class RequestAcceptance {
       if (request.acceptance != null && typeof request.acceptance !== 'object')
         conflict('ACCEPTANCE_INVALID', id);
       const op = request.acceptance as Acceptance | undefined;
+      const selection =
+        choice &&
+        Object.prototype.hasOwnProperty.call(
+          choice,
+          'expectedAssignmentRevision',
+        )
+          ? (choice as AssignmentSelection)
+          : undefined;
+      if (op && (selection || choice?.continuation)) {
+        if (choice?.continuation)
+          assertContinuation(request, choice.continuation);
+        else if (!sameSelection(op.selection, selection))
+          conflict(TherapyReminderError.AssignmentStale, id);
+        if (
+          request.accepted &&
+          request.courseRevision !== op.resultCourseRevision
+        )
+          conflict(TherapyReminderError.AssignmentStale, id);
+      } else if (!op) {
+        if (choice?.continuation)
+          conflict(TherapyReminderError.ContinuationStale, id);
+        if (selection) assertAssignmentSelection(request, selection);
+      }
+
       if (
         op &&
         (!rawId(op.id) ||
@@ -194,7 +246,7 @@ export class RequestAcceptance {
       if (!op && request.acceptancePending) conflict('ACCEPTANCE_INVALID', id);
       if (
         op &&
-        choice &&
+        choice?.mode &&
         (choice.mode !== op.mode ||
           choice.expectedVersion !== op.version ||
           (choice.mode === 'attach' && choice.clientEntryId !== op.entryId))
@@ -209,7 +261,7 @@ export class RequestAcceptance {
             op.entryId !== rawId(entry.clientEntryId))
         )
           conflict('ACCEPTANCE_INVALID', id);
-        if (choice && !op) conflict('CHOICE_CONFLICT', id);
+        if (choice?.mode && !op) conflict('CHOICE_CONFLICT', id);
         if (op)
           await new CourseOpening(this.records, op.owner, op.userId).release(
             op.id,
@@ -232,6 +284,7 @@ export class RequestAcceptance {
       const claimed = await this.records.requests.updateOne(
         {
           _id: request._id,
+          ...selectedAssignmentFence(request),
           psychologist: request.psychologist,
           accepted: { $ne: true },
           acceptance: null,
@@ -463,8 +516,12 @@ export class RequestAcceptance {
           accepted: true,
           status: 'accepted',
           acceptancePending: false,
-          updatedAt: new Date(),
+          updatedAt: this.now(),
+          ...endAssignment(request).$set,
+          'acceptance.resultCourseRevision':
+            (request.courseRevision ?? 0) + (request.acceptancePending ? 1 : 2),
         },
+        $unset: endAssignment(request).$unset,
         $inc: { courseRevision: 1 },
       },
     );

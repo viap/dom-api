@@ -226,6 +226,89 @@ describe('ApplicationAssignmentDeliveryService recovery', () => {
     },
   );
 
+  it('excludes only the returned request author from followup, preserving independent coordinator duties', () => {
+    const other = new Types.ObjectId();
+    const source = {
+      ...application,
+      handoff: {
+        state: 'needs_psychologist',
+        revision: 2,
+        followup: {
+          ...notice,
+          operation: 'return',
+          returnAuthorId: String(userId),
+        },
+      },
+    };
+    const duties = (row, user) =>
+      (service as any)
+        .groups(row, user, new Date())
+        .flatMap((group) => group.parts.map((part) => part.duty));
+    expect(duties(source, { _id: userId, roles: [Role.Admin] })).toEqual([
+      'coordinator',
+    ]);
+    for (const role of [Role.Editor, Role.Accountant, Role.Psychologist])
+      expect(
+        duties(
+          { ...source, assignedTo: other, coordinatorRevision: 2 },
+          { _id: other, roles: [role] },
+        ),
+      ).toEqual(['coordinator', 'followup']);
+    // Returning to the original author still suppresses followup, even if the
+    // author message has not been created or its send outcome is unknown.
+    expect(
+      duties(
+        { ...source, coordinatorRevision: 3 },
+        { _id: userId, roles: [Role.Admin] },
+      ),
+    ).toEqual(['coordinator']);
+    expect(
+      duties(
+        {
+          ...source,
+          handoff: {
+            ...source.handoff,
+            followup: { ...notice, operation: 'ineligible' },
+          },
+        },
+        { _id: userId, roles: [Role.Admin] },
+      ),
+    ).toEqual(['coordinator', 'followup']);
+  });
+
+  it('rechecks author exclusion inside the source delivery fence', async () => {
+    const source = {
+      ...application,
+      coordinatorNotice: undefined,
+      handoff: {
+        state: 'needs_psychologist',
+        revision: 2,
+        followup: { ...notice, operation: 'return' },
+      },
+    };
+    const user = { _id: userId, roles: [Role.Admin] };
+    const key = (service as any).groups(source, user, new Date())[0].key;
+    applications.findOne.mockReturnValueOnce(query(source)).mockReturnValueOnce(
+      query({
+        ...source,
+        handoff: {
+          ...source.handoff,
+          followup: {
+            ...source.handoff.followup,
+            returnAuthorId: String(userId),
+          },
+        },
+      }),
+    );
+    expect(
+      await service.claim(String(id), key, {
+        userId: String(userId),
+        telegramId: 'synthetic',
+      }),
+    ).toBeNull();
+    expect(deliveries.create).not.toHaveBeenCalled();
+  });
+
   it('grants normally when no unresolved history remains', async () => {
     // The native parent update shares the same fence as the mocked model DB.
     applications.db.collection = applications.db.db.collection;

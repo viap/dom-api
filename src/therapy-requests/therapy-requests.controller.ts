@@ -1,3 +1,17 @@
+import { TherapyReminderError } from '@/therapy-requests/enums/therapy-request-reminder-error.enum';
+import {
+  AssignmentSelection,
+  LinkedManagementCommand,
+  assertAssignmentAuthority,
+  isBotActor,
+} from '@/therapy-requests/therapy-request-assignment';
+import {
+  assignmentSelectionSchema,
+  linkedManagementSchema,
+  decisionSchema,
+  attentionQuerySchema,
+  reminderCardSchema,
+} from '@/therapy-requests/schemas/joi.therapy-request-assignment.schema';
 import type { Response } from 'express';
 import {
   BadRequestException,
@@ -57,6 +71,72 @@ export class TherapyRequestsController {
     return this.list(request, response, params);
   }
 
+  @Get('queues/attention')
+  @Roles(Role.Admin, Role.Editor)
+  @Header('Cache-Control', 'private, no-store')
+  async attention(
+    @Request() request: EnhancedRequest,
+    @Res({ passthrough: true }) response: Response,
+    @Query(new JoiValidationPipe(attentionQuerySchema))
+    query: { search?: string; limit: number; offset: number },
+  ) {
+    const result = await this.therapyRequestService.attention(
+      this.actor(request),
+      query,
+    );
+    response.setHeader('X-Total-Count', String(result.total));
+    return result.rows;
+  }
+
+  @Get('reminders/:therapyRequestId')
+  @Header('Cache-Control', 'private, no-store')
+  reminderCard(
+    @Request() request: EnhancedRequest,
+    @Param('therapyRequestId') id: string,
+    @Query(new JoiValidationPipe(reminderCardSchema))
+    query: { route: 'p' | 'm'; assignmentRevision: number },
+  ) {
+    return this.therapyRequestService.reminderCard(
+      id,
+      this.actor(request),
+      query,
+    );
+  }
+
+  @Post(':therapyRequestId/manage')
+  @Roles(Role.Admin, Role.Editor)
+  @HttpCode(200)
+  manage(
+    @Request() request: EnhancedRequest,
+    @Param('therapyRequestId') id: string,
+    @Body(new JoiValidationPipe(linkedManagementSchema))
+    command: LinkedManagementCommand,
+  ) {
+    return this.therapyRequestService.manageLinked(
+      id,
+      this.actor(request),
+      command,
+    );
+  }
+
+  @Post(':therapyRequestId/waiting-for-client')
+  @Roles(Role.Psychologist)
+  @HttpCode(200)
+  waiting(
+    @Request() request: EnhancedRequest,
+    @Param('therapyRequestId') id: string,
+    @Body(new JoiValidationPipe(assignmentSelectionSchema))
+    selection: AssignmentSelection,
+  ) {
+    if (!isBotActor(request.userContext)) throw new ForbiddenException();
+    assertAssignmentAuthority(this.actor(request), selection, 'waiting');
+    return this.therapyRequestService.markWaiting(
+      id,
+      this.actor(request),
+      selection,
+    );
+  }
+
   @Get(':therapyRequestId')
   @Header('Cache-Control', 'private, no-store')
   getOne(
@@ -92,11 +172,12 @@ export class TherapyRequestsController {
     @Param('linkedRequestId') id: string,
     @Request() request: EnhancedRequest,
     @Body(new JoiValidationPipe(linkedMutationSchema))
-    command: LinkedRequestSelection & {
-      action: 'accept' | 'decline' | 'redirect';
-      target?: string;
-      choice?: AcceptTherapyRequestDto;
-    },
+    command: LinkedRequestSelection &
+      AcceptTherapyRequestDto & {
+        action: 'accept' | 'decline' | 'redirect' | 'waiting';
+        target?: string;
+        choice?: AcceptTherapyRequestDto;
+      },
   ) {
     return this.therapyRequestService.linkedMutation(
       id,
@@ -170,21 +251,25 @@ export class TherapyRequestsController {
     @Request() req: EnhancedRequest,
     @Param('therapyRequestId') requestId: string,
     @Body(new JoiValidationPipe(restoreSchema))
-    dto: Pick<ArchiveCommand, 'expectedVersion'>,
+    dto: Pick<ArchiveCommand, 'expectedVersion'> & {
+      operationId?: string;
+      targetOwner?: string | null;
+    },
   ) {
-    await this.therapyRequestService.assertCourseHandoffTransition(requestId);
-    return this.therapyRequestService
-      .archive()
-      .transition({ requestId }, this.actor(req), 'restore', dto);
+    return this.therapyRequestService.restore(requestId, this.actor(req), dto);
   }
 
   @Post()
   @Roles(Role.Admin, Role.Editor)
   create(
+    @Request() request: EnhancedRequest,
     @Body(new JoiValidationPipe(joiCreateTherapyRequestSchema))
     createData: CreateTherapyRequestDto,
   ) {
-    return this.therapyRequestService.create(createData);
+    return this.therapyRequestService.create(
+      createData,
+      request.userContext.userId,
+    );
   }
 
   @Post(':therapyRequestId/accept')
@@ -194,12 +279,11 @@ export class TherapyRequestsController {
     @Body(new JoiValidationPipe(acceptTherapyRequestSchema))
     choice?: AcceptTherapyRequestDto,
   ) {
-    // A psychologist's claim must still name them, so a concurrent transfer
-    // to a colleague wins; admins and editors accept on anyone's behalf.
+    this.checkDecision(request, choice, 'accept');
     return this.therapyRequestService.acceptRequest(
       therapyRequestId,
       this.ownPsychologistId(request),
-      choice?.mode ? choice : undefined,
+      choice,
     );
   }
 
@@ -207,10 +291,15 @@ export class TherapyRequestsController {
   rejectRequest(
     @Request() request: EnhancedRequest,
     @Param('therapyRequestId') therapyRequestId: string,
+    @Body(new JoiValidationPipe(decisionSchema))
+    selection?: AssignmentSelection,
   ) {
+    this.checkDecision(request, selection, 'reject');
     return this.therapyRequestService.rejectRequest(
       therapyRequestId,
+      this.actor(request),
       this.ownPsychologistId(request),
+      selection?.context ? selection : undefined,
     );
   }
 
@@ -221,9 +310,21 @@ export class TherapyRequestsController {
     @Body(new JoiValidationPipe(joiUpdateTherapyRequestSchema))
     updateData: UpdateTherapyRequestDto,
   ) {
-    // A psychologist may only transfer their own request to a colleague.
+    if (updateData.psychologist)
+      this.checkDecision(request, updateData, 'transfer');
     if (!this.canManageAll(request)) {
-      if (Object.keys(updateData).some((field) => field !== 'psychologist')) {
+      if (
+        Object.keys(updateData).some(
+          (field) =>
+            ![
+              'psychologist',
+              'expectedAssignmentRevision',
+              'expectedCourseVersion',
+              'expectedOwner',
+              'context',
+            ].includes(field),
+        )
+      ) {
         throw new ForbiddenException();
       }
       if (!updateData.psychologist) {
@@ -244,6 +345,11 @@ export class TherapyRequestsController {
     @Param('therapyRequestId') therapyRequestId: string,
     @Request() request: EnhancedRequest,
   ) {
+    if (
+      isBotActor(request.userContext) &&
+      !request.userContext.roles.includes(Role.Admin)
+    )
+      throw new ForbiddenException();
     return this.therapyRequestService.remove(
       therapyRequestId,
       this.actor(request),
@@ -255,6 +361,37 @@ export class TherapyRequestsController {
   // undefined means "any request" and is returned only to admins and editors;
   // anyone else without a psychologist profile is refused here as well as in
   // the guard.
+  private checkDecision(
+    request: EnhancedRequest,
+    command: AcceptTherapyRequestDto,
+    action: string,
+  ) {
+    if (!isBotActor(request.userContext)) return;
+    if (command?.continuation && action === 'accept') {
+      if (
+        !request.userContext.roles.includes(Role.Psychologist) ||
+        request.psychologistContext?.id !== command.continuation.owner
+      )
+        throw new ForbiddenException();
+      return;
+    }
+    assertAssignmentAuthority(
+      this.actor(request),
+      command as AssignmentSelection,
+      action,
+    );
+    if (
+      !command ||
+      !Object.prototype.hasOwnProperty.call(
+        command,
+        'expectedAssignmentRevision',
+      )
+    )
+      throw new BadRequestException({
+        code: TherapyReminderError.SelectionRequired,
+      });
+  }
+
   private ownPsychologistId(request: EnhancedRequest): string | undefined {
     if (this.canManageAll(request)) {
       return undefined;
