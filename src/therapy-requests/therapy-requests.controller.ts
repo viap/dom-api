@@ -297,6 +297,7 @@ export class TherapyRequestsController {
     this.checkDecision(request, selection, 'reject');
     return this.therapyRequestService.rejectRequest(
       therapyRequestId,
+      this.actor(request),
       this.ownPsychologistId(request),
       selection?.context ? selection : undefined,
     );

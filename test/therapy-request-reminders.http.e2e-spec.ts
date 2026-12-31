@@ -115,6 +115,23 @@ reminderMongoDescribe(
           .expect(403);
       },
     );
+    it.each([Role.Admin, Role.Editor])(
+      'notifies the author when the assigned psychologist also has the %s role',
+      async (role) => {
+        await f.records.users.updateOne(
+          { _id: oid(f.ids.ownerUser) },
+          { $set: { roles: [Role.Psychologist, role] } },
+        );
+        await call('post', route() + '/reject')
+          .send(await f.selection())
+          .expect(201, 'true');
+        const row = await f.read();
+        expect(row.psychologist).toBeUndefined();
+        expect(row.returnNotifications).toEqual([
+          expect.objectContaining({ authorId: f.ids.admin, state: 'pending' }),
+        ]);
+      },
+    );
     it('authorizes creator navigation and applies attention filters before X-Total-Count', async () => {
       await call('get', '/therapy-requests/queues/attention', f.ids.admin)
         .expect(200)
@@ -320,7 +337,12 @@ reminderMongoDescribe(
             action: 'decline',
           });
         else
-          await f.service.rejectRequest(f.ids.request, f.ids.owner, selection);
+          await f.service.rejectRequest(
+            f.ids.request,
+            f.actor,
+            f.ids.owner,
+            selection,
+          );
         const notifier = app.get(NotificationsService);
         const batch = await notifier.getAllActiveForBot([
           f.ids.admin,

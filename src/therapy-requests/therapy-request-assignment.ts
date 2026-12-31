@@ -300,9 +300,23 @@ export function isLinkedArchivedRequest(row: mongo.Document) {
   );
 }
 
-export function returnObligation(row: mongo.Document, at: Date) {
+export function returnObligation(
+  row: mongo.Document,
+  at: Date,
+  actor: CourseActor,
+) {
   const authorId = originalCreator(row);
-  if (!authorId || !rawId(row.psychologist)) return undefined;
+  const actorUserId = rawId(actor.userId);
+  const assigned = rawId(row.psychologist);
+  if (
+    !assigned ||
+    !actor.roles.includes(Role.Psychologist) ||
+    rawId(actor.owner) !== assigned ||
+    !authorId ||
+    !actorUserId ||
+    authorId === actorUserId
+  )
+    return undefined;
   return {
     notificationId: new Types.ObjectId(),
     assignmentRevision: assignmentRevision(row),

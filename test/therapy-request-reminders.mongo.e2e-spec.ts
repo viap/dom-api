@@ -59,6 +59,59 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
   const age = (hours: number, extra = 0) =>
     f.setNow(new Date(at.getTime() + hours * hour + extra));
 
+  it.each(['staff', 'psychologist', 'self', 'dual-role', 'other-owner'])(
+    'creates an ordinary return duty only for another author: %s',
+    async (actor) => {
+      if (actor === 'self')
+        await f.records.requests.updateOne(
+          { _id: oid(f.ids.request) },
+          { $set: { createdBy: f.ids.ownerUser } },
+        );
+      const staff = actor === 'staff' || actor === 'other-owner';
+      const combined = {
+        ...f.actor,
+        roles: [...f.actor.roles, ...f.admin.roles],
+      };
+      const current =
+        actor === 'staff'
+          ? f.admin
+          : actor === 'other-owner'
+          ? { ...combined, userId: f.ids.otherUser, owner: f.ids.otherOwner }
+          : actor === 'dual-role'
+          ? combined
+          : f.actor;
+      await f.service.rejectRequest(
+        f.ids.request,
+        current,
+        staff || actor === 'dual-role' ? undefined : f.ids.owner,
+        staff ? undefined : await f.selection(),
+      );
+      const row = await f.read();
+      expect(row.psychologist).toBeUndefined();
+      if (actor === 'psychologist' || actor === 'dual-role')
+        expect(row.returnNotifications).toEqual([
+          expect.objectContaining({ authorId: f.ids.admin, state: 'pending' }),
+        ]);
+      else expect(row.returnNotifications).toBeUndefined();
+    },
+  );
+
+  it('does not create a self-return duty or suppress the linked author followup', async () => {
+    await f.seed(true);
+    await f.records.requests.updateOne(
+      { _id: oid(f.ids.request) },
+      { $set: { createdBy: f.ids.ownerUser } },
+    );
+    await f.service.linkedMutation(f.ids.request, f.actor, {
+      ...(await f.selection()),
+      owner: f.ids.owner,
+      revision: 1,
+      action: 'decline',
+    });
+    expect((await f.read()).returnNotifications).toBeUndefined();
+    expect((await app()).handoff.followup.returnAuthorId).toBeNull();
+  });
+
   const manage = async (
     action: 'edit' | 'transfer' | 'close' | 'delete',
     patch = {},
@@ -490,7 +543,13 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
         action === 'accept'
           ? () => f.service.acceptRequest(f.ids.request, f.ids.owner, selection)
           : action === 'reject'
-          ? () => f.service.rejectRequest(f.ids.request, f.ids.owner, selection)
+          ? () =>
+              f.service.rejectRequest(
+                f.ids.request,
+                f.actor,
+                f.ids.owner,
+                selection,
+              )
           : action === 'waiting'
           ? () => f.service.markWaiting(f.ids.request, f.actor, selection)
           : () =>

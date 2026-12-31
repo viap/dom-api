@@ -1990,7 +1990,7 @@ export class ApplicationHandoffService
     const at = this.now();
     const id = randomUUID();
     const returned =
-      action === 'decline' ? returnObligation(request, at) : undefined;
+      action === 'decline' ? returnObligation(request, at, actor) : undefined;
     let next: ApplicationHandoff;
     if (action === 'redirect') {
       const psychologist = await this.eligiblePsychologist(target);

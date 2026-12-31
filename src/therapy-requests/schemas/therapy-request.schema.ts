@@ -138,6 +138,14 @@ if (!isLegacyCourseSchema()) {
   );
 }
 
+schemaTherapyRequest.index(
+  { 'returnNotifications.authorId': 1 },
+  {
+    name: 'therapy_return_pending_author',
+    partialFilterExpression: { 'returnNotifications.state': 'pending' },
+  },
+);
+
 export const reminderIndexName = 'therapy_assignment_due';
 schemaTherapyRequest.index(
   { assignedAt: 1, _id: 1 },

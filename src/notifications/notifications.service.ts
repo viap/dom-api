@@ -347,7 +347,9 @@ export class NotificationsService {
     }
     const ids = uniqueIds.slice(0, MAX_BOT_CANDIDATES);
     const users = ids.length ? await this.userService.getRolesByIds(ids) : [];
-    await this.materializeTherapyReturns(ids);
+    await isolateDeliveryRecovery('therapy_return_materialization', () =>
+      this.materializeTherapyReturns(ids),
+    );
     const notifications = await this.getAllActive();
     return Promise.all(
       notifications.map(async (notification) => ({
@@ -379,6 +381,8 @@ export class NotificationsService {
     const requests = this.notificationModel.db.collection('therapyrequests');
     const cursor = requests
       .find({
+        'returnNotifications.state': 'pending',
+        'returnNotifications.authorId': { $in: ids },
         returnNotifications: {
           $elemMatch: {
             state: 'pending',
@@ -405,8 +409,26 @@ export class NotificationsService {
             _id: event.notificationId,
             therapyReturn: marker,
           };
-          if (!(await this.therapyReturnAudience(candidate, event.authorId)))
+          const audience = await this.therapyReturnEligibility(
+            candidate,
+            event.authorId,
+          );
+          const duty = {
+            _id: row._id,
+            returnNotifications: {
+              $elemMatch: {
+                notificationId: event.notificationId,
+                state: 'pending',
+              },
+            },
+          };
+          if (audience !== 'eligible') {
+            if (audience === 'ineligible')
+              await requests.updateOne(duty, {
+                $set: { 'returnNotifications.$.state': 'ineligible' },
+              });
             continue;
+          }
           const data = joiCreateNotificationSchema.validate({
             type: NotificationTypes.MESSAGE,
             roles: [Role.Admin, Role.Editor],
@@ -437,18 +459,9 @@ export class NotificationsService {
             .catch((error) => {
               if (error?.code !== 11000) throw error;
             });
-          await requests.updateOne(
-            {
-              _id: row._id,
-              returnNotifications: {
-                $elemMatch: {
-                  notificationId: event.notificationId,
-                  state: 'pending',
-                },
-              },
-            },
-            { $set: { 'returnNotifications.$.state': 'created' } },
-          );
+          await requests.updateOne(duty, {
+            $set: { 'returnNotifications.$.state': 'created' },
+          });
         }
       }
     } finally {
@@ -464,9 +477,26 @@ export class NotificationsService {
     userId: string,
     deliveryKey?: string,
   ) {
+    return (
+      (await this.therapyReturnEligibility(
+        notification,
+        userId,
+        deliveryKey,
+      )) === 'eligible'
+    );
+  }
+
+  private async therapyReturnEligibility(
+    notification: {
+      _id?: unknown;
+      therapyReturn?: Notification['therapyReturn'];
+    },
+    userId: string,
+    deliveryKey?: string,
+  ) {
     const marker = notification.therapyReturn;
     if (!marker || marker.authorId !== userId || !validateObjectId(userId))
-      return false;
+      return 'ineligible' as const;
     const db = this.notificationModel.db.db;
     const row = await new TherapyRequestRelations(db).read(marker.requestId);
     const user = await db
@@ -481,32 +511,36 @@ export class NotificationsService {
       !row.returnNotifications?.some(
         (event) =>
           String(event.notificationId) === String(notification._id) &&
+          event.state !== 'ineligible' &&
           event.authorId === userId &&
           event.assignmentRevision === marker.assignmentRevision,
       )
     )
-      return false;
+      return 'ineligible' as const;
     const relation = await new TherapyRequestRelations(db).classify(row);
-    if (relation.kind === 'ordinary') return true;
-    if (relation.kind !== 'linked') return false;
+    if (relation.kind === 'ordinary') return 'eligible' as const;
+    if (relation.kind !== 'linked') return 'blocked' as const;
     const app = relation.application;
-    return (
-      applicationAvailable({
+    if (
+      !applicationAvailable({
         ...app,
         ...(deliveryKey && app.deliveryOperation?.key === deliveryKey
           ? { deliveryOperation: null }
           : {}),
-      }) &&
-      (user.roles.includes(Role.Admin) ||
-        (!row.accepted &&
-          !row.acceptancePending &&
-          !row.acceptance &&
-          !row.legacyHandoffAcceptance &&
-          row.status !== 'archived' &&
-          ['awaiting', 'needs_psychologist', 'revoked'].includes(
-            app.handoff.state,
-          )))
-    );
+      })
+    )
+      return 'blocked' as const;
+    return user.roles.includes(Role.Admin) ||
+      (!row.accepted &&
+        !row.acceptancePending &&
+        !row.acceptance &&
+        !row.legacyHandoffAcceptance &&
+        row.status !== 'archived' &&
+        ['awaiting', 'needs_psychologist', 'revoked'].includes(
+          app.handoff.state,
+        ))
+      ? ('eligible' as const)
+      : ('ineligible' as const);
   }
 
   private async grantTherapyReturn(

@@ -1,4 +1,5 @@
 import { oid } from '@/psychologists/course-records';
+import { Role } from '@/roles/enums/roles.enum';
 import { ApplicationHandoffService } from '@/applications/application-handoff.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
@@ -503,7 +504,15 @@ describe('RequestsService', () => {
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
       await expect(
-        service.rejectRequest(requestId, ownId),
+        service.rejectRequest(
+          requestId,
+          {
+            userId: '507f1f77bcf86cd799439077',
+            owner: ownId,
+            roles: [Role.Psychologist],
+          },
+          ownId,
+        ),
       ).rejects.toMatchObject({
         response: expect.objectContaining({ code: 'VERSION_STALE' }),
       });

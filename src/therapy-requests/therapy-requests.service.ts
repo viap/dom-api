@@ -1785,6 +1785,7 @@ export class TherapyRequestsService {
   // assigned to them, so a concurrent transfer wins.
   async rejectRequest(
     therapyRequestId: string,
+    actor: CourseActor,
     ownPsychologistId?: string,
     selection?: AssignmentSelection,
   ): Promise<boolean> {
@@ -1804,7 +1805,9 @@ export class TherapyRequestsService {
       conflict(TherapyReminderError.AssignmentStale, validId);
     if (selection) assertAssignmentSelection(raw, selection);
     const ending = endAssignment(raw);
-    const returned = returnObligation(raw, this.now());
+    // Staff can also be the assigned psychologist. ownPsychologistId is
+    // only the write restriction, not the identity of the person returning.
+    const returned = returnObligation(raw, this.now(), actor);
     const legacy = isLegacyCourseSchema();
     const rejected = await this.therapyRequestModel.db.db
       .collection<{

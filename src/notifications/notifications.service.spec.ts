@@ -20,6 +20,72 @@ import { ApplicationFormType } from '@/applications/enums/application-form-type.
 import { joiCreateNotificationSchema } from './schemas/joi.create-notification.schema';
 import { model, Types } from 'mongoose';
 
+describe('therapy return recovery', () => {
+  it.each(['ineligible', 'blocked'])(
+    'terminates only permanently ineligible pending duties: %s',
+    async (eligibility) => {
+      const service: any = Object.create(NotificationsService.prototype);
+      const authorId = String(new Types.ObjectId());
+      const event = {
+        notificationId: new Types.ObjectId(),
+        authorId,
+        assignmentRevision: 1,
+        state: 'pending',
+      };
+      const row = { _id: new Types.ObjectId(), returnNotifications: [event] };
+      const cursor = {
+        async *[Symbol.asyncIterator]() {
+          yield row;
+        },
+        close: jest.fn(),
+      };
+      const requests = {
+        find: jest.fn(() => ({ batchSize: () => cursor })),
+        updateOne: jest.fn(),
+      };
+      service.notificationModel = { db: { collection: () => requests } };
+      service.therapyReturnEligibility = jest
+        .fn()
+        .mockResolvedValue(eligibility);
+      await service.materializeTherapyReturns([authorId]);
+      expect(requests.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          'returnNotifications.state': 'pending',
+          'returnNotifications.authorId': { $in: [authorId] },
+        }),
+      );
+      if (eligibility === 'ineligible')
+        expect(requests.updateOne).toHaveBeenCalledWith(
+          {
+            _id: row._id,
+            returnNotifications: {
+              $elemMatch: {
+                notificationId: event.notificationId,
+                state: 'pending',
+              },
+            },
+          },
+          { $set: { 'returnNotifications.$.state': 'ineligible' } },
+        );
+      else expect(requests.updateOne).not.toHaveBeenCalled();
+      expect(cursor.close).toHaveBeenCalled();
+    },
+  );
+
+  it('still returns the regular batch when return recovery fails', async () => {
+    const service: any = Object.create(NotificationsService.prototype);
+    service.userService = { getRolesByIds: jest.fn().mockResolvedValue([]) };
+    service.materializeTherapyReturns = jest
+      .fn()
+      .mockRejectedValue(new Error('unavailable'));
+    service.getAllActive = jest.fn().mockResolvedValue([]);
+    await expect(
+      service.getAllActiveForBot([String(new Types.ObjectId())]),
+    ).resolves.toEqual([]);
+    expect(service.getAllActive).toHaveBeenCalled();
+  });
+});
+
 describe('review regressions: notification references', () => {
   const setup = (parent: any, admitted = true) => {
     const service: any = Object.create(NotificationsService.prototype);
