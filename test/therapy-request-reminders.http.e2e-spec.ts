@@ -161,6 +161,34 @@ reminderMongoDescribe(
       );
       expect((await f.read()).accepted).toBe(true);
     });
+    it('lets an admin correct an accepted request without changing its assignment or client', async () => {
+      await call('post', route() + '/accept', f.ids.ownerUser, false).expect(
+        201,
+        'true',
+      );
+      const before = await f.read();
+      const patch = {
+        name: 'Corrected name',
+        descr: 'Corrected description',
+        contacts: [
+          { network: 'telegram', username: 'correctedtest', hidden: false },
+        ],
+      };
+      await call('put', route(), f.ids.admin, false).send(patch).expect(200);
+      const after = await f.read();
+      expect(after).toMatchObject({
+        ...patch,
+        accepted: true,
+        assignmentRevision: before.assignmentRevision,
+        acceptance: before.acceptance,
+        clientEntryId: before.clientEntryId,
+        psychologist: before.psychologist,
+      });
+      await call('put', route(), f.ids.admin, false)
+        .send({ psychologist: f.ids.otherOwner })
+        .expect(409);
+      expect(await f.read()).toEqual(after);
+    });
     it('rejects creator mass assignment and assigns the verified actor', async () => {
       await call('post', '/therapy-requests', f.ids.admin)
         .send({

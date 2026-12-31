@@ -1,5 +1,6 @@
 import {
   BeforeApplicationShutdown,
+  ConflictException,
   Injectable,
   Logger,
   OnApplicationBootstrap,
@@ -195,6 +196,9 @@ export class TherapyRequestRemindersService
     const user = await this.db
       .collection('users')
       .findOne({ _id: oid(id) }, { projection: { roles: 1, telegramId: 1 } });
+    // A known creator may be temporarily unreadable. Keep the stage pending
+    // just as for a missing session, without granting a delivery attempt.
+    if (!user && stage === 'creator7') return { userId: id, telegramId: null };
     const permitted =
       stage === 'creator7'
         ? user?.roles?.includes(Role.Admin) ||
@@ -237,7 +241,6 @@ export class TherapyRequestRemindersService
   }
 
   async due(sessions: ReminderSession[]) {
-    await this.expire();
     const now = this.clock.now();
     const available = new Set(
       sessions.map((session) => `${session.userId}:${session.telegramId}`),
@@ -269,12 +272,37 @@ export class TherapyRequestRemindersService
       .batchSize(100);
     try {
       for await (const row of cursor) {
+        let classification: ReturnType<TherapyRequestRelations['require']>;
+        let pendingChecked = false;
         for (const stage of reminderStages) {
           if (!this.ready(row.reminders?.[stage], now)) continue;
           try {
-            const current = await this.eligible(row, stage, now);
-            if (!current) continue;
-            const recipient = current.recipient;
+            if (!this.active(row) || !this.clock.window(row, stage, now))
+              continue;
+            classification ??= this.relations.require(row);
+            const relation = await classification;
+            const recipient = await this.recipient(
+              row,
+              stage,
+              relation.kind === 'linked',
+            );
+            if (!recipient && stage !== 'creator7') continue;
+            if (
+              recipient &&
+              (!recipient.telegramId ||
+                !available.has(`${recipient.userId}:${recipient.telegramId}`))
+            )
+              continue;
+            if (
+              relation.kind === 'linked' &&
+              (!applicationAvailable(relation.application) ||
+                relation.application.handoff.state !== 'awaiting')
+            )
+              continue;
+            if (!pendingChecked) {
+              await this.records.checkPending(row);
+              pendingChecked = true;
+            }
             if (!recipient && stage === 'creator7') {
               await this.requests.updateOne(
                 {
@@ -331,6 +359,28 @@ export class TherapyRequestRemindersService
     connectionId: string,
     claimId?: string,
     connectionActive = () => true,
+  ) {
+    try {
+      return await this.claimCurrent(
+        key,
+        session,
+        connectionId,
+        claimId,
+        connectionActive,
+      );
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      this.logger.warn('reminder_candidate_conflict');
+      return null;
+    }
+  }
+
+  private async claimCurrent(
+    key: ReminderKey,
+    session: ReminderSession,
+    connectionId: string,
+    claimId: string | undefined,
+    connectionActive: () => boolean,
   ) {
     const row = await this.relations.read(key.requestId);
     const now = this.clock.now();
@@ -636,8 +686,15 @@ export class TherapyRequestRemindersService
     );
   }
   private async finishReport(attempt: Attempt, now: Date) {
-    if (!attempt || !(await validReminderHistory(this.db, attempt)))
+    if (!attempt) return false;
+    if (!(await validReminderHistory(this.db, attempt))) {
+      const terminal = await this.attempts.updateOne(
+        { _id: attempt._id, result: attempt.result, reportAppliedAt: null },
+        { $set: { reportAppliedAt: now, historyInvalid: true } },
+      );
+      if (terminal.modifiedCount) this.logger.warn('reminder_history_invalid');
       return false;
+    }
     if (!attempt.reconciliation)
       await this.applyCurrent(
         attempt as unknown as ReminderKey,

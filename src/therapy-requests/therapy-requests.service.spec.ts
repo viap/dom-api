@@ -469,17 +469,20 @@ describe('RequestsService', () => {
   describe('owner-conditional writes', () => {
     const requestId = '507f1f77bcf86cd799439099';
     const ownId = '507f1f77bcf86cd799439088';
+    let rawUpdate: jest.Mock;
 
     beforeEach(() => {
+      rawUpdate = jest.fn().mockResolvedValue({ matchedCount: 0 });
       (therapyRequestModel as any).exists = jest.fn().mockResolvedValue(null);
       (therapyRequestModel as any).db = {
         db: {
           collection: (name: string) => ({
+            updateOne: rawUpdate,
             findOne: jest.fn().mockResolvedValue(
               name === 'therapyrequests'
                 ? {
                     _id: oid(requestId),
-                    psychologist: oid(ownId),
+                    psychologist: ownId,
                     accepted: false,
                   }
                 : null,
@@ -499,14 +502,16 @@ describe('RequestsService', () => {
         .fn()
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
-      await expect(service.rejectRequest(requestId, ownId)).resolves.toBe(
-        false,
-      );
+      await expect(
+        service.rejectRequest(requestId, ownId),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'VERSION_STALE' }),
+      });
 
-      const filter = model.findOneAndUpdate.mock.calls[0][0];
-      expect(String(filter.psychologist)).toBe(ownId);
-      expect(model.findOneAndUpdate.mock.calls[0][1]).toEqual({
-        $set: { assignmentRevision: 0 },
+      const filter = rawUpdate.mock.calls[0][0];
+      expect(filter.psychologist).toBe(ownId);
+      expect(rawUpdate.mock.calls[0][1]).toEqual({
+        $set: { assignmentRevision: 0, updatedAt: expect.any(Date) },
         $unset: {
           psychologist: 1,
           lastTransition: 1,
@@ -530,12 +535,16 @@ describe('RequestsService', () => {
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
       await expect(
-        service.update(requestId, { psychologist: 'p2' } as any, ownId),
-      ).resolves.toBeNull();
+        service.update(
+          requestId,
+          { psychologist: '507f1f77bcf86cd799439077' } as any,
+          ownId,
+        ),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'VERSION_STALE' }),
+      });
 
-      expect(String(model.findOneAndUpdate.mock.calls[0][0].psychologist)).toBe(
-        ownId,
-      );
+      expect(String(rawUpdate.mock.calls[0][0].psychologist)).toBe(ownId);
       expect(notificationsService.create).not.toHaveBeenCalled();
     });
   });

@@ -27,6 +27,7 @@ export class ApplicationAssignmentDelivery {
   @Prop() grantedAt?: Date;
   @Prop({ type: Object }) result?: DeliveryResult;
   @Prop({ select: false }) reportAppliedAt?: Date;
+  @Prop({ select: false }) historyInvalid?: boolean;
   @Prop({ type: Object, select: false }) reconciliation?: Record<
     string,
     unknown

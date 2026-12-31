@@ -19,6 +19,7 @@ import {
   endAssignment,
   isBotActor,
   continuationFor,
+  isSystemArchivedRequest,
 } from '@/therapy-requests/therapy-request-assignment';
 import {
   ConflictException,
@@ -220,8 +221,18 @@ export class TherapyRequestsService {
         !row.acceptancePending &&
         row.status !== 'archived' &&
         !row.waitingForClientAt,
-      ...(row.acceptancePending
-        ? { acceptanceContinuation: continuationFor(row) }
+      ...(own &&
+      (row.acceptancePending ||
+        (relation.kind === 'linked' &&
+          relation.application.reservation?.kind === 'accept'))
+        ? {
+            acceptanceContinuation: continuationFor(
+              row,
+              relation.kind === 'linked'
+                ? relation.application.reservation ?? {}
+                : undefined,
+            ),
+          }
         : {}),
     };
   }
@@ -459,8 +470,9 @@ export class TherapyRequestsService {
         allowedActions:
           doc.acceptancePending &&
           (own ||
-            actor.roles.includes(Role.Admin) ||
-            actor.roles.includes(Role.Editor))
+            (!isBotActor(actor) &&
+              (actor.roles.includes(Role.Admin) ||
+                actor.roles.includes(Role.Editor))))
             ? ['continueAcceptance']
             : [],
         caseCode: (error.getResponse() as { code: string }).code,
@@ -574,6 +586,10 @@ export class TherapyRequestsService {
     const pending =
       !accepted &&
       (request.acceptancePending || application.reservation?.kind === 'accept');
+    const mayContinue =
+      !isBotActor(actor) ||
+      (actor.roles.includes(Role.Psychologist) &&
+        actor.owner === rawId(request.psychologist));
     const status =
       request.status === 'archived'
         ? 'archived'
@@ -588,7 +604,7 @@ export class TherapyRequestsService {
         ? {
             status,
             caseCode: 'ACCEPTANCE_PENDING',
-            allowedActions: ['continueAcceptance'],
+            allowedActions: mayContinue ? ['continueAcceptance'] : [],
             acceptancePending: true,
           }
         : {
@@ -629,11 +645,11 @@ export class TherapyRequestsService {
         status !== 'archived' &&
         applicationAvailable(application) &&
         !request.waitingForClientAt,
-      ...(pending
+      ...(pending && mayContinue
         ? {
             acceptanceContinuation: continuationFor(
               request,
-              application.reservation ?? request.acceptance,
+              application.reservation ?? {},
             ),
           }
         : {}),
@@ -674,12 +690,26 @@ export class TherapyRequestsService {
   ) {
     const request = await this.relations.read(id);
     if (!request) throw new NotFoundException();
+    // An interrupted restore can leave the request one write ahead of the
+    // website. Only the original operation may resume that reservation.
     if (
       request.sourceApplicationId instanceof Types.ObjectId &&
-      request.accepted !== true
+      request.accepted !== true &&
+      command.operationId &&
+      request.lastTransition?.action === 'restore' &&
+      request.lastTransition.operationId === command.operationId
     )
       return this.handoffs.restoreSystemArchive(id, actor, command);
-    await this.relations.require(request);
+    const relation = await this.relations.require(request);
+    if (relation.kind === 'linked') {
+      if (isSystemArchivedRequest(request))
+        return this.handoffs.restoreSystemArchive(id, actor, command);
+      if (
+        request.accepted !== true ||
+        request.websiteHandoff?.state !== 'accepted'
+      )
+        throw new ConflictException({ code: 'use_website_handoff' });
+    }
     return this.archive().transition(
       { requestId: id },
       actor,
@@ -935,7 +965,10 @@ export class TherapyRequestsService {
           return {
             ...row,
             acceptancePending: true,
-            allowedActions: ['continueAcceptance'],
+            allowedActions:
+              actor.roles.includes(Role.Psychologist) && actor.owner === owner
+                ? ['continueAcceptance']
+                : [],
           };
         const broken = courseCase(request, row);
         if (broken)
@@ -1105,7 +1138,11 @@ export class TherapyRequestsService {
         ...(broken ? { caseCode: broken } : {}),
         status: archived ? 'archived' : doc.accepted ? 'accepted' : 'pending',
         allowedActions: doc.acceptancePending
-          ? ['continueAcceptance']
+          ? !isBotActor(actor) ||
+            (actor.roles.includes(Role.Psychologist) &&
+              actor.owner === psychologist)
+            ? ['continueAcceptance']
+            : []
           : allowed
           ? [archived ? 'restore' : 'archive']
           : [],
@@ -1344,6 +1381,8 @@ export class TherapyRequestsService {
     }
 
     const raw = await this.ordinary(validId);
+    if (ownPsychologistId && rawId(raw.psychologist) !== ownPsychologistId)
+      conflict(TherapyReminderError.AssignmentStale, validId);
     const {
       expectedAssignmentRevision,
       expectedCourseVersion,
@@ -1399,22 +1438,34 @@ export class TherapyRequestsService {
     const legacy = isLegacyCourseSchema();
     if (legacy && updateData.psychologist)
       await this.checkLegacyRequestLinks(validId, ownPsychologistId);
-    const updated = await this.therapyRequestModel
-      .findOneAndUpdate(
+    const updated = await this.therapyRequestModel.db.db
+      .collection('therapyrequests')
+      .updateOne(
         {
-          _id: validId,
+          _id: oid(validId),
+          // Match the observed owner and completed acceptance even on ordinary
+          // edits. A full form may include the previous owner after a transfer.
           ...selectedAssignmentFence(raw),
-          acceptancePending: { $ne: true },
           status: { $ne: 'archived' },
-          ...(updateData.psychologist
+          ...(raw.accepted !== true && {
+            acceptance: null,
+            legacyHandoffAcceptance: null,
+          }),
+          ...(changedOwner || ownPsychologistId
             ? { clientEntryId: null, accepted: { $ne: true } }
-            : {}),
-          ...(ownPsychologistId
-            ? { psychologist: valueToObjectId(ownPsychologistId) }
             : {}),
         },
         {
-          $set: { ...updateData, ...analyticsPatch, ...assignment.$set },
+          $set: {
+            ...updateData,
+            ...analyticsPatch,
+            ...assignment.$set,
+            ...(updateData.user && { user: oid(updateData.user) }),
+            ...(updateData.psychologist && {
+              psychologist: oid(updateData.psychologist),
+            }),
+            updatedAt: this.now(),
+          },
           $unset: {
             ...assignment.$unset,
             ...(!legacy && changedOwner ? { lastTransition: 1 } : {}),
@@ -1425,14 +1476,12 @@ export class TherapyRequestsService {
               }
             : {}),
         },
-        { new: true },
-      )
-      .exec();
+      );
 
-    if (!updated) {
+    if (!updated.matchedCount) {
       if (selection) conflict(TherapyReminderError.AssignmentStale, validId);
       await this.checkMutationConflict(validId, ownPsychologistId);
-      return null;
+      conflict('VERSION_STALE', validId);
     }
 
     if (changedOwner) {
@@ -1652,13 +1701,16 @@ export class TherapyRequestsService {
     }
 
     const raw = await this.ordinary(validId);
+    if (ownPsychologistId && rawId(raw.psychologist) !== ownPsychologistId)
+      conflict(TherapyReminderError.AssignmentStale, validId);
     if (selection) assertAssignmentSelection(raw, selection);
     const ending = endAssignment(raw);
     const legacy = isLegacyCourseSchema();
-    const rejected = await this.therapyRequestModel
-      .findOneAndUpdate(
+    const rejected = await this.therapyRequestModel.db.db
+      .collection('therapyrequests')
+      .updateOne(
         {
-          _id: validId,
+          _id: oid(validId),
           ...selectedAssignmentFence(raw),
           sourceApplicationId: null,
           accepted: { $ne: true },
@@ -1668,25 +1720,26 @@ export class TherapyRequestsService {
                 status: { $ne: 'archived' },
               }
             : {}),
-          ...(ownPsychologistId
-            ? { psychologist: valueToObjectId(ownPsychologistId) }
-            : {}),
+          ...(ownPsychologistId ? { psychologist: raw.psychologist } : {}),
         },
         legacy
-          ? { $set: ending.$set, $unset: { psychologist: 1, ...ending.$unset } }
+          ? {
+              $set: { ...ending.$set, updatedAt: this.now() },
+              $unset: { psychologist: 1, ...ending.$unset },
+            }
           : {
-              $set: ending.$set,
+              $set: { ...ending.$set, updatedAt: this.now() },
               $unset: { psychologist: 1, lastTransition: 1, ...ending.$unset },
               $inc: { courseRevision: 1 },
             },
-      )
-      .exec();
+      );
 
-    if (!rejected && selection)
+    if (!rejected.matchedCount && selection)
       conflict(TherapyReminderError.AssignmentStale, validId);
-    if (!rejected && !legacy)
+    if (!rejected.matchedCount && !legacy)
       await this.checkMutationConflict(validId, ownPsychologistId);
-    return !!rejected;
+    if (!rejected.matchedCount) conflict('VERSION_STALE', validId);
+    return true;
   }
 
   private async checkMutationConflict(id: string, owner?: string) {
@@ -1735,16 +1788,21 @@ export class TherapyRequestsService {
     if (isLegacyCourseSchema()) await this.checkLegacyRequestLinks(validId);
     else
       await new CourseRecords(this.therapyRequestModel.db.db).checkPending(row);
-    const removed = await this.therapyRequestModel.findOneAndDelete({
-      _id: validId,
-      ...selectedAssignmentFence(row),
-      acceptance: null,
-      legacyHandoffAcceptance: null,
-      status: { $ne: 'archived' },
-      clientEntryId: null,
-      accepted: { $ne: true },
-    });
-    if (!removed) await this.checkMutationConflict(validId);
-    return !!removed;
+    const removed = await this.therapyRequestModel.db.db
+      .collection('therapyrequests')
+      .deleteOne({
+        _id: oid(validId),
+        ...selectedAssignmentFence(row),
+        acceptance: null,
+        legacyHandoffAcceptance: null,
+        status: { $ne: 'archived' },
+        clientEntryId: null,
+        accepted: { $ne: true },
+      });
+    if (!removed.deletedCount) {
+      await this.checkMutationConflict(validId);
+      conflict('VERSION_STALE', validId);
+    }
+    return true;
   }
 }

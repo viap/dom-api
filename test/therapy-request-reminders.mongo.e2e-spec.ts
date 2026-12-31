@@ -168,6 +168,26 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
     expect(after.createdBy).toBe(before.createdBy);
     expect(f.notifications.create).not.toHaveBeenCalled();
   });
+  it('does not undo a concurrent transfer on a same-owner admin save', async () => {
+    const get = f.service.getById.bind(f.service);
+    let winner: mongo.Document;
+    jest.spyOn(f.service, 'getById').mockImplementationOnce(async (id) => {
+      const card = await get(id);
+      await f.service.update(id, { psychologist: f.ids.otherOwner });
+      winner = await f.read();
+      return card;
+    });
+    await expect(
+      f.service.update(f.ids.request, {
+        psychologist: f.ids.owner,
+        descr: 'Outdated form',
+      }),
+    ).rejects.toMatchObject({ response: { code: 'VERSION_STALE' } });
+    expect(await f.read()).toEqual(winner);
+    expect(String(winner.psychologist)).toBe(f.ids.otherOwner);
+    expect(winner.assignmentRevision).toBe(2);
+    expect(f.notifications.create).toHaveBeenCalledTimes(1);
+  });
   it.each(['accept', 'reject', 'waiting', 'transfer'])(
     'rejects the original %s choice after A to B to A',
     async (action) => {
@@ -565,7 +585,32 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
           { $set: { roles: [Role.User] } },
         );
         expect(await candidate('creator7')).toBeUndefined();
+        expect((await f.read()).reminders.creator7.state).toBe('skipped');
+        await f.records.users.updateOne(
+          { _id: oid(f.ids.editor) },
+          { $set: { roles: [Role.Editor] } },
+        );
+        expect(await candidate('creator7')).toBeUndefined();
       }
+    },
+  );
+  it.each([false, true])(
+    'retries an unavailable known creator only in the current window linked=%s',
+    async (linked) => {
+      await f.seed(linked, at);
+      age(168);
+      const user = await f.records.users.findOneAndDelete({
+        _id: oid(f.ids.admin),
+      });
+      expect(await candidate('creator7')).toBeUndefined();
+      expect((await f.read()).reminders.creator7.state).toBe('pending');
+      await f.records.users.insertOne(user);
+      age(720, -1);
+      expect(await candidate('creator7')).toMatchObject({
+        userId: f.ids.admin,
+      });
+      age(720);
+      expect(await candidate('creator7')).toBeUndefined();
     },
   );
   it('filters attention before counting and never exposes linked psychologist contacts', async () => {
@@ -688,18 +733,71 @@ reminderMongoDescribe('therapy reminders on isolated MongoDB', () => {
         state === 'awaiting' ? f.ids.owner : null,
       );
       const command = { ...permission, operationId: randomUUID() };
-      const restored = await f.handoffs.restoreSystemArchive(
-        f.ids.request,
-        f.admin,
-        command,
+      const restored = await f.service.restore(f.ids.request, f.admin, command);
+      expect(await f.service.restore(f.ids.request, f.admin, command)).toEqual(
+        restored,
       );
-      expect(
-        await f.handoffs.restoreSystemArchive(f.ids.request, f.admin, command),
-      ).toEqual(restored);
+      await expect(
+        f.service.restore(f.ids.request, f.admin, {
+          ...command,
+          targetOwner: command.targetOwner ? null : f.ids.owner,
+        }),
+      ).rejects.toThrow();
       expect((await f.read()).history).toHaveLength(2);
       expect(f.notifications.create).not.toHaveBeenCalled();
     },
   );
+  it('resumes the exact restore after the request write and before the website commit', async () => {
+    await f.seed(true, at);
+    age(720);
+    await f.reminders.processDue();
+    const permission = await f.handoffs.restorePermission(
+      await f.read(),
+      f.admin,
+    );
+    const command = { ...permission, operationId: randomUUID() };
+    const applications = (f.handoffs as any).applications;
+    const write = applications.updateOne.bind(applications);
+    const hook = jest
+      .spyOn(applications, 'updateOne')
+      .mockImplementation((...args: any[]) => {
+        if (args[1].$set?.handoff?.state === 'awaiting') {
+          hook.mockRestore();
+          return {
+            exec: async () => {
+              throw new Error('interrupted restore');
+            },
+          } as any;
+        }
+        return write(...args);
+      });
+    await expect(
+      f.service.restore(f.ids.request, f.admin, command),
+    ).rejects.toThrow('interrupted restore');
+    const afterWrite = await f.read();
+    expect(afterWrite.status).toBe('pending');
+    expect((await app()).reservation.id).toEqual(command.operationId);
+    await expect(
+      f.service.restore(f.ids.request, f.admin, {
+        ...command,
+        operationId: randomUUID(),
+      }),
+    ).rejects.toThrow();
+    expect((await app()).reservation.id).toEqual(command.operationId);
+    const receipt = await f.service.restore(f.ids.request, f.admin, command);
+    expect(receipt).toMatchObject({
+      operationId: command.operationId,
+      psychologistId: f.ids.owner,
+    });
+    expect(await f.service.restore(f.ids.request, f.admin, command)).toEqual(
+      receipt,
+    );
+    expect((await app()).handoff.revision).toBe(
+      afterWrite.websiteHandoff.revision,
+    );
+    expect(await f.read()).toEqual(afterWrite);
+    expect(f.notifications.create).not.toHaveBeenCalled();
+  });
   it('keeps a hidden revoked source hidden during cleanup and completes after the first write', async () => {
     await f.seed(true, at);
     const trash = { at, actorId: f.ids.admin, operationId: randomUUID() };

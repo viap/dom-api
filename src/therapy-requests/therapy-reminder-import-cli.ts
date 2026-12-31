@@ -1,3 +1,4 @@
+import { mongoRuntimeOptions } from '@/mongo-runtime-options';
 import { createConnection, mongo } from 'mongoose';
 import { TherapyReminderImport } from '@/therapy-requests/therapy-reminder-import';
 import {
@@ -40,10 +41,23 @@ export async function reminderImportCli(
       args.includes('--backup-verified'),
       'REMINDER_BACKUP_CONFIRMATION_REQUIRED',
     );
+  const runtime = mongoRuntimeOptions();
+  if (!process.env.MONGO_TEST_URL)
+    requireFact(
+      runtime.dbName && !['admin', 'local', 'config'].includes(runtime.dbName),
+      'REMINDER_DATABASE_REQUIRED',
+    );
   const options = {
     monitorCommands: !!observe,
     serverSelectionTimeoutMS: 3000,
-    ...(process.env.MONGO_TEST_URL ? {} : { dbName: process.env.MONGO_DBNAME }),
+    ...(process.env.MONGO_TEST_URL
+      ? {}
+      : {
+          dbName: runtime.dbName,
+          ...(runtime.user && {
+            auth: { username: runtime.user, password: runtime.pass },
+          }),
+        }),
   };
   // Calculation/fix never loads Nest or registers Mongoose models.
   if (!apply) {
@@ -82,6 +96,7 @@ export async function reminderImportCli(
   );
   const connection = await createConnection(uri, {
     ...options,
+    ...(process.env.MONGO_TEST_URL ? {} : runtime),
     autoCreate: false,
     autoIndex: false,
   }).asPromise();

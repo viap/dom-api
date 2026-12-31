@@ -115,3 +115,78 @@ describe('ordinary reminder result recovery', () => {
     },
   );
 });
+
+describe('terminal reminder history', () => {
+  it('marks invalid history without changing request reminders', async () => {
+    const service = Object.create(TherapyRequestRemindersService.prototype);
+    const updateOne = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+    const requests = { updateOne: jest.fn() };
+    Object.defineProperty(service, 'attempts', { value: { updateOne } });
+    Object.defineProperty(service, 'requests', { value: requests });
+    Object.defineProperty(service, 'db', { value: {} });
+    service.logger = { warn: jest.fn() };
+    const now = new Date();
+    const attempt = { _id: 'invalid', result: { outcome: 'unknown' } };
+    expect(await service.finishReport(attempt, now)).toBe(false);
+    expect(updateOne).toHaveBeenCalledWith(
+      { _id: 'invalid', result: attempt.result, reportAppliedAt: null },
+      { $set: { reportAppliedAt: now, historyInvalid: true } },
+    );
+    expect(requests.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('reminder polling work', () => {
+  it('classifies once, checks pending once, and skips eligibility for other sessions', async () => {
+    const row = {
+      _id: oid(newId()),
+      psychologist: newId(),
+      assignmentRevision: 1,
+      assignedAt: new Date(),
+      reminders: {
+        psychologist3: { state: 'pending' },
+        psychologist7: { state: 'pending' },
+        creator7: { state: 'pending' },
+      },
+    };
+    const cursor = {
+      sort() {
+        return this;
+      },
+      batchSize() {
+        return this;
+      },
+      close: jest.fn().mockResolvedValue(undefined),
+      async *[Symbol.asyncIterator]() {
+        yield row;
+      },
+    };
+    const service = Object.create(TherapyRequestRemindersService.prototype);
+    service.duePositions = new Map();
+    service.clock = { now: () => new Date(), window: () => new Date() };
+    service.expire = jest
+      .fn()
+      .mockRejectedValue(new Error('poll must not sweep'));
+    const classify = jest.fn().mockResolvedValue({ kind: 'ordinary' });
+    const checkPending = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(service, 'requests', {
+      value: { find: () => cursor },
+    });
+    Object.defineProperty(service, 'relations', {
+      value: { require: classify },
+    });
+    Object.defineProperty(service, 'records', { value: { checkPending } });
+    const session = { userId: newId(), telegramId: '1234' };
+    service.recipient = jest.fn().mockResolvedValue(session);
+    expect(await service.due([session])).toHaveLength(3);
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(checkPending).toHaveBeenCalledTimes(1);
+    checkPending.mockClear();
+    expect(
+      await service.due([{ userId: newId(), telegramId: '5678' }]),
+    ).toEqual([]);
+    expect(checkPending).not.toHaveBeenCalled();
+    expect(service.expire).not.toHaveBeenCalled();
+    expect(cursor.close).toHaveBeenCalledTimes(2);
+  });
+});

@@ -1018,6 +1018,7 @@ export class ApplicationHandoffService
     let app = await this.findApplication(String(request.sourceApplicationId));
     if (
       app.reservation?.kind === 'system_restore' &&
+      app.reservation.requestId === id &&
       app.reservation.id === command.operationId &&
       app.reservation.actorId === actor.userId &&
       app.reservation.inputVersion === command.expectedVersion &&
@@ -1042,6 +1043,12 @@ export class ApplicationHandoffService
       last.handoffRevision === app.handoff.revision
     )
       return this.restoreReceipt(request);
+    if (
+      request.history?.some(
+        (event: mongo.Document) => event.operationId === command.operationId,
+      )
+    )
+      throw new ConflictException({ code: 'VERSION_STALE' });
     const permission = await this.restorePermission(request, actor);
     if (
       !permission ||
@@ -1111,8 +1118,15 @@ export class ApplicationHandoffService
       request.history?.some(
         (event: mongo.Document) => event.operationId === reservation.id,
       )
-    )
-      return;
+    ) {
+      if (
+        request.history[request.history.length - 1].operationId ===
+          reservation.id &&
+        request.websiteHandoff?.revision === reservation.next.revision
+      )
+        return;
+      throw new ConflictException({ code: 'VERSION_STALE' });
+    }
     const relation = await new TherapyRequestRelations(this.records.db).require(
       request,
     );

@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { TherapyRequestRemindersService } from '@/therapy-requests/therapy-request-reminders.service';
 import { reminderCapability } from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
 import { ApplicationAssignmentDeliveryService } from '@/applications/application-assignment-delivery.service';
@@ -104,6 +105,31 @@ describe('WsGateway', () => {
     expect(active()).toBe(false);
     expect(await gateway.reminderClaim(client, command)).toBe(false);
   });
+  it('acks a claim whose request became ineligible after polling', async () => {
+    const client = createClient('stale-reminder', botHeader) as never;
+    connectionHandler(client);
+    await gateway.remindersDue(client, {
+      capability: reminderCapability,
+      sessions: [],
+    });
+    const service = Object.create(TherapyRequestRemindersService.prototype);
+    service.claimCurrent = jest
+      .fn()
+      .mockRejectedValue(new ConflictException({ code: 'ASSIGNMENT_INVALID' }));
+    service.logger = { warn: jest.fn() };
+    reminders.claim.mockImplementation((...args) => service.claim(...args));
+    await expect(
+      gateway.reminderClaim(client, {
+        capability: reminderCapability,
+        requestId: '1'.repeat(24),
+        assignmentRevision: 1,
+        stage: 'creator7',
+        session: { userId: '2'.repeat(24), telegramId: '1234' },
+      }),
+    ).resolves.toBe(false);
+    expect(service.logger.warn).toHaveBeenCalledTimes(1);
+  });
+
   it('validates the full reminder report key and never uses the old report channel', async () => {
     const client = createClient('reminder-result', botHeader) as never;
     connectionHandler(client);
