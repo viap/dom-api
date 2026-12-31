@@ -1,3 +1,5 @@
+import { oid } from '@/psychologists/course-records';
+import { Role } from '@/roles/enums/roles.enum';
 import { ApplicationHandoffService } from '@/applications/application-handoff.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
@@ -468,9 +470,31 @@ describe('RequestsService', () => {
   describe('owner-conditional writes', () => {
     const requestId = '507f1f77bcf86cd799439099';
     const ownId = '507f1f77bcf86cd799439088';
+    let rawUpdate: jest.Mock;
 
     beforeEach(() => {
+      rawUpdate = jest.fn().mockResolvedValue({ matchedCount: 0 });
       (therapyRequestModel as any).exists = jest.fn().mockResolvedValue(null);
+      (therapyRequestModel as any).db = {
+        db: {
+          collection: (name: string) => ({
+            updateOne: rawUpdate,
+            findOne: jest.fn().mockResolvedValue(
+              name === 'therapyrequests'
+                ? {
+                    _id: oid(requestId),
+                    psychologist: ownId,
+                    accepted: false,
+                  }
+                : null,
+            ),
+            find: jest.fn().mockReturnValue({
+              collation: jest.fn().mockReturnThis(),
+              toArray: async () => [],
+            }),
+          }),
+        },
+      };
     });
 
     it('reject only applies while the request is still assigned to the caller', async () => {
@@ -479,14 +503,31 @@ describe('RequestsService', () => {
         .fn()
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
-      await expect(service.rejectRequest(requestId, ownId)).resolves.toBe(
-        false,
-      );
+      await expect(
+        service.rejectRequest(
+          requestId,
+          {
+            userId: '507f1f77bcf86cd799439077',
+            owner: ownId,
+            roles: [Role.Psychologist],
+          },
+          ownId,
+        ),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'VERSION_STALE' }),
+      });
 
-      const filter = model.findOneAndUpdate.mock.calls[0][0];
-      expect(String(filter.psychologist)).toBe(ownId);
-      expect(model.findOneAndUpdate.mock.calls[0][1]).toEqual({
-        $unset: { psychologist: 1, lastTransition: 1 },
+      const filter = rawUpdate.mock.calls[0][0];
+      expect(filter.psychologist).toBe(ownId);
+      expect(rawUpdate.mock.calls[0][1]).toEqual({
+        $set: { assignmentRevision: 0, updatedAt: expect.any(Date) },
+        $unset: {
+          psychologist: 1,
+          lastTransition: 1,
+          assignedAt: '',
+          waitingForClientAt: '',
+          reminders: '',
+        },
         $inc: { courseRevision: 1 },
       });
     });
@@ -503,12 +544,16 @@ describe('RequestsService', () => {
         .mockReturnValue({ exec: jest.fn().mockResolvedValue(null) });
 
       await expect(
-        service.update(requestId, { psychologist: 'p2' } as any, ownId),
-      ).resolves.toBeNull();
+        service.update(
+          requestId,
+          { psychologist: '507f1f77bcf86cd799439077' } as any,
+          ownId,
+        ),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'VERSION_STALE' }),
+      });
 
-      expect(String(model.findOneAndUpdate.mock.calls[0][0].psychologist)).toBe(
-        ownId,
-      );
+      expect(String(rawUpdate.mock.calls[0][0].psychologist)).toBe(ownId);
       expect(notificationsService.create).not.toHaveBeenCalled();
     });
   });

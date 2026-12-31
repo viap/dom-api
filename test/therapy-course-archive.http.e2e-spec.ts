@@ -123,7 +123,10 @@ mongoDescribe('course archive over guarded HTTP', () => {
         },
       );
     });
-    afterEach(() => {
+    afterEach(async () => {
+      await connection.db
+        .collection('applications')
+        .deleteOne({ _id: oid(source) });
       if (previousClient === undefined) delete process.env.BOT_CLIENT_NAME;
       else process.env.BOT_CLIENT_NAME = previousClient;
     });
@@ -135,10 +138,20 @@ mongoDescribe('course archive over guarded HTTP', () => {
     const linkedRoute = list + '/linked/' + request;
     const selection = { owner, revision: 2 };
     async function accept() {
+      const { body } = await botGet(linkedRoute, ownerUser)
+        .query(selection)
+        .expect(200);
       await http(app.getHttpServer())
         .post(linkedRoute)
         .set('Authorization', botAuth(ownerUser))
-        .send({ ...selection, action: 'accept' })
+        .send({
+          ...selection,
+          action: 'accept',
+          expectedAssignmentRevision: body.assignmentRevision,
+          expectedCourseVersion: body.expectedVersion,
+          expectedOwner: owner,
+          context: 'personal',
+        })
         .expect(200, 'true');
     }
     const known = {
@@ -180,10 +193,22 @@ mongoDescribe('course archive over guarded HTTP', () => {
           expect(await rows('accepted=false')).toEqual([
             {
               ...known,
+              assignmentRevision: null,
+              assignedAt: null,
+              waitingForClientAt: null,
               accepted: false,
               status: 'pending',
               allowedActions: [],
               clientEntryId: null,
+              ...(!legacy && {
+                therapyRequestId: request,
+                psychologistId: owner,
+                expectedVersion: expect.any(String),
+                management: {
+                  handoffRevision: 2,
+                  actions: ['transfer', 'edit', 'close', 'delete'],
+                },
+              }),
             },
           ]);
           expect(await rows('accepted=true')).toEqual([]);
@@ -200,6 +225,12 @@ mongoDescribe('course archive over guarded HTTP', () => {
             descr: marker,
           });
           noPrivateState(pending);
+          if (legacy) expect(pending).not.toHaveProperty('management');
+          else
+            expect(pending.management).toEqual({
+              handoffRevision: 2,
+              actions: ['transfer', 'edit', 'close', 'delete'],
+            });
           expect(
             (await botGet(list + '/psychologist/' + owner).expect(200)).body,
           ).toEqual([]);
@@ -224,6 +255,9 @@ mongoDescribe('course archive over guarded HTTP', () => {
           const entry = legacy ? null : expect.stringMatching(/^[a-f0-9]{24}$/);
           expect(accepted[0]).toEqual({
             ...known,
+            assignmentRevision: 0,
+            assignedAt: null,
+            waitingForClientAt: null,
             status: 'accepted',
             accepted: true,
             clientEntryId: entry,
@@ -347,6 +381,9 @@ mongoDescribe('course archive over guarded HTTP', () => {
       );
 
       it('keeps populated ordinary details out of the list and available on the card', async () => {
+        await connection.db
+          .collection('applications')
+          .deleteOne({ _id: oid(source) });
         await records.requests.updateOne(
           { _id: oid(request) },
           {
@@ -460,11 +497,15 @@ mongoDescribe('course archive over guarded HTTP', () => {
         'keeps the row read-only for %s',
         async (code) => {
           await accept();
-          if (!linked)
+          if (!linked) {
+            await connection.db
+              .collection('applications')
+              .deleteOne({ _id: oid(source) });
             await records.requests.updateOne(
               { _id: oid(request) },
               { $unset: { sourceApplicationId: '', websiteHandoff: '' } },
             );
+          }
           const profile = await records.profiles.findOne({ _id: oid(owner) });
           const user =
             code === 'OWNER_USER_MISSING'
@@ -505,6 +546,9 @@ mongoDescribe('course archive over guarded HTTP', () => {
       'matches the card diagnosis %s even with a broken reverse link',
       async (code) => {
         await accept();
+        await connection.db
+          .collection('applications')
+          .deleteOne({ _id: oid(source) });
         await records.requests.updateOne(
           { _id: oid(request) },
           {
@@ -587,9 +631,9 @@ mongoDescribe('course archive over guarded HTTP', () => {
         expect(card).not.toHaveProperty('expectedVersion');
       }
     });
-    it('does not extend the exception to the editor, foreign psychologist or a former admin', async () => {
+    it('denies a non-author editor, foreign psychologist or former admin', async () => {
       expect(await rows('accepted=false', editor)).toEqual([]);
-      await botGet(route, editor).expect(409);
+      await botGet(route, editor).expect(403);
       await records.profiles.insertOne({
         _id: oid(newId()),
         user: oid(other),
@@ -619,7 +663,7 @@ mongoDescribe('course archive over guarded HTTP', () => {
         { _id: oid(admin) },
         { $set: { roles: ['editor'] } },
       );
-      await api.get(route).set('Authorization', token).expect(409);
+      await api.get(route).set('Authorization', token).expect(403);
       await records.users.updateOne(
         { _id: oid(admin) },
         { $set: { roles: ['user'] } },

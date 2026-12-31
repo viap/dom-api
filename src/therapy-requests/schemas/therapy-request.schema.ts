@@ -1,5 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { PsychologistDocument } from '../../psychologists/schemas/psychologist.schema';
+import { PsychologistDocument } from '@/psychologists/schemas/psychologist.schema';
 import mongoose, { Document } from 'mongoose';
 import { Contact, contactSchema } from '@/common/schemas/contact.schema';
 import { UserDocument } from '@/users/schemas/user.schema';
@@ -17,6 +17,15 @@ import {
 
 @Schema({ timestamps: true })
 export class TherapyRequest {
+  @Prop({ type: String, select: false, immutable: true }) createdBy?: string;
+  @Prop({ type: Number, select: false }) assignmentRevision?: number;
+  @Prop({ type: Date, select: false }) assignedAt?: Date;
+  @Prop({ type: Date, select: false }) waitingForClientAt?: Date;
+  @Prop({ type: Array, select: false, default: undefined })
+  reminderHistory?: unknown[];
+  @Prop({ type: Array, select: false, default: undefined })
+  returnNotifications?: unknown[];
+  @Prop({ type: Object, select: false }) reminders?: Record<string, unknown>;
   @Prop() clientEntryId?: string;
   @Prop() acceptancePending?: boolean;
   @Prop() courseRevision?: number;
@@ -127,4 +136,39 @@ if (!isLegacyCourseSchema()) {
     { 'acceptance.owner': 1, 'acceptance.userId': 1 },
     { partialFilterExpression: { acceptancePending: true } },
   );
+}
+
+schemaTherapyRequest.index(
+  { 'returnNotifications.authorId': 1 },
+  {
+    name: 'therapy_return_pending_author',
+    partialFilterExpression: { 'returnNotifications.state': 'pending' },
+  },
+);
+
+export const reminderIndexName = 'therapy_assignment_due';
+schemaTherapyRequest.index(
+  { assignedAt: 1, _id: 1 },
+  {
+    name: reminderIndexName,
+    partialFilterExpression: { assignedAt: { $type: 'date' } },
+  },
+);
+// Creation returns an in-memory document, where select:false is insufficient.
+for (const option of ['toJSON', 'toObject'] as const) {
+  schemaTherapyRequest.set(option, {
+    transform: (_doc, ret) => {
+      for (const key of [
+        'createdBy',
+        'assignmentRevision',
+        'assignedAt',
+        'waitingForClientAt',
+        'reminders',
+        'reminderHistory',
+        'returnNotifications',
+      ])
+        delete ret[key];
+      return ret;
+    },
+  });
 }

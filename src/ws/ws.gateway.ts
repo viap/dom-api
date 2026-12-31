@@ -1,4 +1,15 @@
-import { BeforeApplicationShutdown, OnModuleInit } from '@nestjs/common';
+import { TherapyRequestRemindersService } from '@/therapy-requests/therapy-request-reminders.service';
+import {
+  reminderCapability,
+  remindersDueSchema,
+  reminderClaimSchema,
+  reminderResultSchema,
+} from '@/therapy-requests/schemas/joi.therapy-reminder.schema';
+import {
+  BeforeApplicationShutdown,
+  OnModuleInit,
+  Optional,
+} from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -43,6 +54,7 @@ export class WsGateway
   private readonly botSockets = new Set<string>();
   private readonly running = new Set<Promise<void>>();
   private stopping = false;
+  private readonly reminderSockets = new Set<string>();
   private readonly assignmentSockets = new Set<string>();
   @WebSocketServer()
   server: Server;
@@ -50,6 +62,8 @@ export class WsGateway
   constructor(
     private notificationsService: NotificationsService,
     private readonly assignmentDelivery: ApplicationAssignmentDeliveryService,
+    @Optional()
+    private readonly reminderDelivery?: TherapyRequestRemindersService,
   ) {}
 
   onModuleInit() {
@@ -67,7 +81,7 @@ export class WsGateway
         client.emit('inited', {
           clientId: client.id,
           apiClient: initClient.name,
-          capabilities: [assignmentCapability],
+          capabilities: [assignmentCapability, reminderCapability],
         });
         return;
       }
@@ -80,6 +94,7 @@ export class WsGateway
   handleDisconnect(client: Socket) {
     this.botSockets.delete(client.id);
     this.assignmentSockets.delete(client.id);
+    this.reminderSockets.delete(client.id);
   }
 
   async beforeApplicationShutdown(): Promise<void> {
@@ -105,6 +120,77 @@ export class WsGateway
       this.running.delete(completion);
       finish();
     }
+  }
+
+  @SubscribeMessage('therapy-reminders/due')
+  async remindersDue(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    return this.runHandler(false as const, async () => {
+      if (!this.botSockets.has(client.id)) return false;
+      const { value, error } = remindersDueSchema.validate(input);
+      if (error || !value) return false;
+      this.reminderSockets.add(client.id);
+      return {
+        capability: reminderCapability,
+        candidates: await this.reminderDelivery.due(value.sessions),
+      };
+    });
+  }
+
+  @SubscribeMessage('therapy-reminders/claim')
+  async reminderClaim(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    return this.runHandler(false as const, async () => {
+      const active = () =>
+        this.botSockets.has(client.id) &&
+        this.reminderSockets.has(client.id) &&
+        !this.stopping;
+      if (!active()) return false;
+      const { value, error } = reminderClaimSchema.validate(input);
+      if (error || !value) return false;
+      return (
+        (await this.reminderDelivery.claim(
+          {
+            requestId: value.requestId,
+            assignmentRevision: value.assignmentRevision,
+            stage: value.stage,
+          },
+          value.session,
+          client.id,
+          value.claimId,
+          active,
+        )) ?? false
+      );
+    });
+  }
+
+  @SubscribeMessage('therapy-reminders/result')
+  async reminderResult(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() input: unknown,
+  ) {
+    return this.runHandler(false as const, async () => {
+      if (
+        !this.botSockets.has(client.id) ||
+        !this.reminderSockets.has(client.id)
+      )
+        return false;
+      const { value, error } = reminderResultSchema.validate(input);
+      if (error || !value) return false;
+      return this.reminderDelivery.report(
+        {
+          requestId: value.requestId,
+          assignmentRevision: value.assignmentRevision,
+          stage: value.stage,
+        },
+        value.claimId,
+        value.result,
+      );
+    });
   }
 
   @SubscribeMessage('application-assignments/due')

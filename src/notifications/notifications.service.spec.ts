@@ -20,6 +20,72 @@ import { ApplicationFormType } from '@/applications/enums/application-form-type.
 import { joiCreateNotificationSchema } from './schemas/joi.create-notification.schema';
 import { model, Types } from 'mongoose';
 
+describe('therapy return recovery', () => {
+  it.each(['ineligible', 'blocked'])(
+    'terminates only permanently ineligible pending duties: %s',
+    async (eligibility) => {
+      const service: any = Object.create(NotificationsService.prototype);
+      const authorId = String(new Types.ObjectId());
+      const event = {
+        notificationId: new Types.ObjectId(),
+        authorId,
+        assignmentRevision: 1,
+        state: 'pending',
+      };
+      const row = { _id: new Types.ObjectId(), returnNotifications: [event] };
+      const cursor = {
+        async *[Symbol.asyncIterator]() {
+          yield row;
+        },
+        close: jest.fn(),
+      };
+      const requests = {
+        find: jest.fn(() => ({ batchSize: () => cursor })),
+        updateOne: jest.fn(),
+      };
+      service.notificationModel = { db: { collection: () => requests } };
+      service.therapyReturnEligibility = jest
+        .fn()
+        .mockResolvedValue(eligibility);
+      await service.materializeTherapyReturns([authorId]);
+      expect(requests.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          'returnNotifications.state': 'pending',
+          'returnNotifications.authorId': { $in: [authorId] },
+        }),
+      );
+      if (eligibility === 'ineligible')
+        expect(requests.updateOne).toHaveBeenCalledWith(
+          {
+            _id: row._id,
+            returnNotifications: {
+              $elemMatch: {
+                notificationId: event.notificationId,
+                state: 'pending',
+              },
+            },
+          },
+          { $set: { 'returnNotifications.$.state': 'ineligible' } },
+        );
+      else expect(requests.updateOne).not.toHaveBeenCalled();
+      expect(cursor.close).toHaveBeenCalled();
+    },
+  );
+
+  it('still returns the regular batch when return recovery fails', async () => {
+    const service: any = Object.create(NotificationsService.prototype);
+    service.userService = { getRolesByIds: jest.fn().mockResolvedValue([]) };
+    service.materializeTherapyReturns = jest
+      .fn()
+      .mockRejectedValue(new Error('unavailable'));
+    service.getAllActive = jest.fn().mockResolvedValue([]);
+    await expect(
+      service.getAllActiveForBot([String(new Types.ObjectId())]),
+    ).resolves.toEqual([]);
+    expect(service.getAllActive).toHaveBeenCalled();
+  });
+});
+
 describe('review regressions: notification references', () => {
   const setup = (parent: any, admitted = true) => {
     const service: any = Object.create(NotificationsService.prototype);
@@ -346,6 +412,7 @@ describe('NotificationsService', () => {
       {
         _id: '507f1f77bcf86cd799439011',
         applicationEvent: { $exists: false },
+        therapyReturn: { $exists: false },
         dispatchClosed: { $ne: true },
       },
       expect.objectContaining({
@@ -775,6 +842,21 @@ describe('NotificationsService', () => {
   });
 
   describe('getAllActiveForBot', () => {
+    beforeEach(() => {
+      (mockNotificationModel as any).db = {
+        collection: () => ({
+          find: () => ({
+            batchSize() {
+              return this;
+            },
+            [Symbol.asyncIterator]: () => ({
+              next: async () => ({ done: true }),
+            }),
+            close: async () => undefined,
+          }),
+        }),
+      };
+    });
     const ADMIN = '507f1f77bcf86cd799439001';
     const STALE = '507f1f77bcf86cd799439002';
     const DONE = '507f1f77bcf86cd799439003';
@@ -787,6 +869,7 @@ describe('NotificationsService', () => {
         toObject: () => ({ _id: 'n1' }),
       };
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([notification]),
         }),
@@ -809,6 +892,7 @@ describe('NotificationsService', () => {
 
     it('caps the candidate ids at 5000', async () => {
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([]),
         }),
@@ -827,6 +911,7 @@ describe('NotificationsService', () => {
 
     it('lists nobody as eligible when no user ids are sent', async () => {
       mockNotificationModel.find.mockReturnValue({
+        select: jest.fn().mockReturnThis(),
         populate: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([
             {
